@@ -1,0 +1,138 @@
+"""Deterministic, auditable NDR rescue conversation state machine.
+
+LLM can be added later for free-form interpretation. Critical TMS actions remain
+validated deterministic operations, never direct model tool calls.
+"""
+import json
+import re
+from datetime import date, timedelta
+
+from app.db import store
+
+REASON_TEXT = {
+    "unreachable": "We couldn't reach you during the delivery attempt.",
+    "customer_unavailable": "We couldn't reach you during the delivery attempt.",
+    "address_issue": "The delivery partner reported an address issue.",
+    "wrong_address": "The delivery partner reported an address issue.",
+    "not_ordered": "The order was marked as not recognised.",
+    "refused": "The delivery was marked as refused.",
+}
+
+TRANSLATIONS = {
+ "en": {"hello":"Hello {name}. We tried delivering order {awb}, but it was unsuccessful. {reason} Would you like to arrange another delivery? Reply with a date and preferred slot (morning, afternoon or evening), or tell me what needs correcting. Reply STOP to opt out.","slot":"Thanks. Please share a delivery date (YYYY-MM-DD) and slot: morning, afternoon or evening.","address":"Please share your corrected address, city and 6-digit pincode. Add a nearby landmark if possible.","confirm":"Thank you. I've recorded your request and updated the delivery system. We'll use the confirmed details for the next step.","refuse":"Understood. I won't arrange another attempt. Thank you for your time.","stop":"You are opted out of automated delivery messages. We will not message you again.","clarify":"I can help reschedule delivery, correct the address, switch to prepaid, or record that you do not want another attempt. Which would you prefer?"},
+ "hi": {"hello":"नमस्ते {name}। आपके ऑर्डर {awb} की डिलीवरी नहीं हो पाई। {reason} क्या आप दोबारा डिलीवरी का समय तय करना चाहेंगे? सुबह, दोपहर या शाम में से बताएं। STOP लिखकर संदेश बंद कर सकते हैं।","slot":"कृपया डिलीवरी की तारीख YYYY-MM-DD में और समय बताएं: morning, afternoon या evening।","address":"कृपया सही पता, शहर, 6 अंकों का पिनकोड और पास का लैंडमार्क भेजें।","confirm":"धन्यवाद। आपका अनुरोध दर्ज करके डिलीवरी सिस्टम में अपडेट कर दिया गया है।","refuse":"ठीक है। हम दोबारा डिलीवरी की व्यवस्था नहीं करेंगे। धन्यवाद।","stop":"आपको स्वचालित संदेशों से हटा दिया गया है।","clarify":"मैं डिलीवरी का समय बदल सकता हूँ, पता सुधार सकता हूँ, प्रीपेड विकल्प दर्ज कर सकता हूँ या डिलीवरी से मना करने का अनुरोध दर्ज कर सकता हूँ। आप क्या चाहेंगे?"},
+ "hinglish": {"hello":"Namaste {name}! Aapke order {awb} ki delivery nahi ho paayi. {reason} Kya hum dobara delivery schedule karein? Morning, afternoon ya evening batayein. STOP bhejkar messages band kar sakte hain.","slot":"Please delivery date YYYY-MM-DD aur slot morning, afternoon ya evening mein bhejein.","address":"Correct address, city, 6-digit pincode aur nearby landmark share karein.","confirm":"Thanks! Aapka request record karke delivery system update kar diya hai.","refuse":"Theek hai. Hum dobara delivery arrange nahi karenge. Thank you.","stop":"Aap automated messages se opt out ho gaye hain.","clarify":"Main delivery reschedule, address correction, prepaid request ya delivery refusal record kar sakta hoon. Aap kya prefer karenge?"},
+ "ta": {"hello":"வணக்கம் {name}. உங்கள் ஆர்டர் {awb} விநியோகிக்க முடியவில்லை. {reason} மீண்டும் விநியோகிக்க ஒரு தேதியும் நேரமும் தேர்வு செய்ய விரும்புகிறீர்களா? morning, afternoon அல்லது evening என பதிலளிக்கவும். நிறுத்த STOP என அனுப்பவும்.","slot":"தயவுசெய்து தேதியை YYYY-MM-DD வடிவிலும் நேரத்தை morning, afternoon அல்லது evening எனவும் அனுப்பவும்.","address":"சரியான முகவரி, நகரம், 6 இலக்க அஞ்சல் குறியீடு மற்றும் அருகிலுள்ள அடையாளத்தை அனுப்பவும்.","confirm":"நன்றி. உங்கள் கோரிக்கை பதிவு செய்யப்பட்டு விநியோக அமைப்பில் புதுப்பிக்கப்பட்டது.","refuse":"சரி. மீண்டும் விநியோக முயற்சி ஏற்பாடு செய்யமாட்டோம். நன்றி.","stop":"தானியங்கி செய்திகளிலிருந்து விலகியுள்ளீர்கள்.","clarify":"மீண்டும் விநியோகம், முகவரி திருத்தம், முன்பணம் அல்லது மறுப்பு ஆகியவற்றில் எது வேண்டும்?"}
+}
+
+
+def detect_language(text, fallback="en"):
+    if re.search(r'[அ-ஹ]', text): return "ta"
+    if re.search(r'[\u0900-\u097F]', text): return "hi"
+    low = text.lower()
+    if any(x in low for x in ["kya", "hai", "nahi", "haan", "karna", "mera", "aap"]): return "hinglish"
+    return fallback if fallback in TRANSLATIONS else "en"
+
+
+def norm_reason(event):
+    raw = str(event.get("reason_code", event.get("reason", event.get("ndr_reason", "unknown")))).lower()
+    for key in REASON_TEXT:
+        if key in raw: return key
+    return "unreachable" if raw in ("customer_not_available", "cnr", "no_response") else raw
+
+
+def start_message(event, language):
+    t = TRANSLATIONS[language]
+    name = str(event.get("customer_name") or "there")
+    awb = str(event.get("awb") or event.get("tracking_number") or "your shipment")
+    reason = REASON_TEXT.get(norm_reason(event), "The delivery attempt was unsuccessful.")
+    return t["hello"].format(name=name, awb=awb, reason=reason)
+
+
+def parse_date(text):
+    match = re.search(r'\b(20\d{2}-\d{2}-\d{2})\b', text)
+    if not match: return None
+    try:
+        d = date.fromisoformat(match.group(1))
+        if d < date.today() or d > date.today() + timedelta(days=3) or d.weekday() == 6: return None
+        return d.isoformat()
+    except ValueError: return None
+
+
+def detect_intent(text):
+    s = text.lower().strip()
+    if s == "stop" or s.startswith("stop "): return "stop"
+    if s in ("no", "nope", "नहीं", "இல்லை"): return "no"
+    if any(x in s for x in ["not ordered", "didn't order", "did not order", "cancel", "don't want", "do not want", "வேண்டாம்", "नहीं चाहिए"]): return "refuse"
+    if any(x in s for x in ["address", "पता", "முகவரி", "landmark", "pin code", "pincode"]): return "address"
+    if any(x in s for x in ["prepaid", "pay online", "online payment", "முன்பணம்"]): return "prepaid"
+    if any(x in s for x in ["morning", "afternoon", "evening", "tomorrow", "कल", "நாளை"]) or parse_date(s): return "reattempt"
+    if any(x in s for x in ["abuse", "fuck", "idiot", "stupid", "போடா"]): return "abuse"
+    if any(x in s for x in ["yes", "haan", "हाँ", "ஆம்", "ok", "okay", "sure"]): return "yes"
+    return "unknown"
+
+
+def mask_pii(text):
+    text = re.sub(r'\b[6-9]\d{9}\b', '[PHONE]', text)
+    text = re.sub(r'\b\d{6}\b', '[PINCODE]', text)
+    text = re.sub(r'\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b', '[EMAIL]', text, flags=re.I)
+    return text
+
+
+def response(cid, text):
+    conv = store.get_conversation(cid)
+    lang = detect_language(text, conv["language"])
+    store.update_conversation(cid, language=lang)
+    t = TRANSLATIONS[lang]
+    if conv["opted_out"]: return []
+    if text.strip().lower() == "stop" or text.strip().lower().startswith("stop "):
+        store.update_conversation(cid, opted_out=1, state="opted_out")
+        return [t["stop"]]
+    intent = detect_intent(text)
+    if intent == "abuse":
+        store.update_conversation(cid, state="closed_abuse")
+        return [t["refuse"]]
+    if intent == "refuse":
+        store.update_conversation(cid, state="awaiting_rto_confirmation", outcome_json=json.dumps({"type":"rto_pending"}))
+        return ["I understand. Please confirm that you want us to stop delivery attempts and return this shipment to the seller. Reply YES to confirm or NO to cancel."]
+    if intent == "yes" and conv["state"] == "awaiting_rto_confirmation":
+        return [{"__action":"rto","payload":{"reason":"Customer declined delivery via rescue chat"}}]
+    if intent == "no" and conv["state"] in ("awaiting_rto_confirmation", "awaiting_slot_confirmation", "awaiting_address_confirmation", "awaiting_prepaid_confirmation"):
+        store.update_conversation(cid, state="open", outcome_json=None)
+        return [t["clarify"]]
+    if intent == "address" or conv["state"] == "awaiting_address":
+        # Accept a compact labelled format so the address can be validated before write-back.
+        pin = re.search(r'(?<!\d)(\d{6})(?!\d)', text)
+        if not pin:
+            store.update_conversation(cid, state="awaiting_address")
+            return [t["address"]]
+        lines = [part.strip() for part in re.split(r'[\n,;]+', text) if part.strip()]
+        line1 = next((x.split(":",1)[1].strip() for x in lines if x.lower().startswith(("address:", "line1:"))), None)
+        city = next((x.split(":",1)[1].strip() for x in lines if x.lower().startswith("city:")), None)
+        landmark = next((x.split(":",1)[1].strip() for x in lines if x.lower().startswith("landmark:")), None)
+        if not line1 or not city:
+            store.update_conversation(cid, state="awaiting_address")
+            return ["Please send the details as: Address: house/street, City: city name, Pincode: 6 digits, Landmark: nearby place."]
+        payload = {"line1": line1, "city": city, "pincode": pin.group(1), "landmark": landmark or ""}
+        store.update_conversation(cid, state="awaiting_address_confirmation", outcome_json=json.dumps({"type":"address_pending", **payload}))
+        return [f"Please confirm this address: {line1}, {city}, pincode {pin.group(1)}, landmark {landmark or 'not provided'}. Reply YES to submit or NO to cancel."]
+    if intent == "yes" and conv["state"] == "awaiting_address_confirmation":
+        outcome = json.loads(conv["outcome_json"] or "{}")
+        return [{"__action":"address","payload":{k:outcome[k] for k in ["line1","city","pincode","landmark"]}}]
+    if intent == "prepaid":
+        store.update_conversation(cid, state="awaiting_prepaid_confirmation", outcome_json=json.dumps({"type":"prepaid_pending"}))
+        return ["I can record a request to switch this shipment to prepaid. Please confirm: reply YES."]
+    if intent == "yes" and conv["state"] == "awaiting_prepaid_confirmation":
+        return [{"__action":"payment-mode","payload":{"mode":"prepaid"}}]
+    if intent == "reattempt":
+        d = parse_date(text)
+        slot = next((s for s in ["morning", "afternoon", "evening"] if s in text.lower()), None)
+        if not d or not slot:
+            store.update_conversation(cid, state="awaiting_slot")
+            return [t["slot"]]
+        store.update_conversation(cid, state="awaiting_slot_confirmation", outcome_json=json.dumps({"type":"reattempt_pending","date":d,"slot":slot}))
+        return [f"Please confirm: should we schedule delivery on {d} in the {slot} slot? Reply YES or NO."]
+    if intent == "yes" and conv["state"] == "awaiting_slot_confirmation":
+        outcome = json.loads(conv["outcome_json"] or "{}")
+        return [{"__action":"reattempt","payload":{"date":outcome["date"],"slot":outcome["slot"],"note":"Customer confirmed via rescue chat"}}]
+    return [t["clarify"]]
