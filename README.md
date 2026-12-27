@@ -185,24 +185,51 @@ http://localhost:8000/docs
 
 ### Deploy the backend to Railway
 
-Create a Railway service from this repository with the root directory set to
-`/backend`. Attach a Volume to the service and set its mount path to `/data`.
-Configure the service to start with:
+Create a Railway service from this repository on branch `updt2` (switch to
+`main` after merging), with the root directory set to `/backend`. Attach a
+Volume to the backend service and set its mount path to `/data`. Railway should
+use Python and install `requirements.txt`; set this start command:
 
 ```bash
 uvicorn app.main:app --host 0.0.0.0 --port $PORT
 ```
 
-Set `DATABASE_PATH=/data/dellivery.db` in the Railway service variables. The
-backend will create and use its SQLite database at that path; the mounted
-Volume preserves it across deployments. Keep the service to one replica when
-using SQLite. If the app already has data in its old `dellivery.db` file, copy
-that file to the Volume before switching `DATABASE_PATH`.
+Set these Railway service variables (replace placeholders with real values):
 
-Set the remaining production environment variables from `backend/.env.example`
-in Railway as needed. At minimum, configure `APP_ENV=production`,
-`API_ACCESS_TOKEN`, `FRONTEND_ORIGINS` with the exact frontend origin,
-`GROQ_API_KEY`, and `TMS_API_KEY`.
+```env
+APP_ENV=production
+API_ACCESS_TOKEN=<generate-a-long-random-secret>
+FRONTEND_ORIGINS=https://dellivery-ndr-rescue-mvp-f2tx.vercel.app
+DATABASE_PATH=/data/dellivery.db
+TMS_BASE_URL=https://d2fx6o52qv8n2b.cloudfront.net
+TMS_API_KEY=<your-tms-api-key>
+GROQ_API_KEY=<your-groq-api-key>
+LLM_PROVIDER=groq
+LLM_MODEL=openai/gpt-oss-120b
+EVAL_ENABLED=false
+MESSAGING_PROVIDER=mock
+VOICE_PROVIDER=mock
+```
+
+`DATABASE_PATH` is optional if Railway supplies `RAILWAY_VOLUME_MOUNT_PATH`;
+the backend then stores `dellivery.db` under that mount automatically. The
+Volume must be mounted before deploy. Keep the service to one replica when
+using SQLite. Existing data in the old `dellivery.db` is not moved
+automatically; copy it to the Volume before switching paths if it must be kept.
+
+### Deploy the frontend to Vercel
+
+Configure the Vercel project to use the `/frontend` root directory, the Next.js
+framework preset, and branch `updt2` until it is merged. Set this environment
+variable for Production (and Preview if needed), then redeploy:
+
+```env
+NEXT_PUBLIC_API_URL=https://dellivery-ndr-rescue-mvp-production.up.railway.app
+```
+
+Do not put `API_ACCESS_TOKEN` in a `NEXT_PUBLIC_` variable. Enter the Railway
+token in the dashboard's access-token field. `/health` is a public connectivity
+check; the API is served under `/api/...`.
 
 ### 3. Set up the frontend
 

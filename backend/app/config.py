@@ -14,7 +14,11 @@ TMS_BASE_URL = os.getenv(
     "https://d2fx6o52qv8n2b.cloudfront.net"
 ).rstrip("/")
 TMS_API_KEY = os.getenv("TMS_API_KEY", "")
-FRONTEND_ORIGINS = [origin.strip() for origin in os.getenv("FRONTEND_ORIGINS", "http://localhost:3000").split(",") if origin.strip()]
+FRONTEND_ORIGINS = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv("FRONTEND_ORIGINS", "http://localhost:3000").split(",")
+    if origin.strip()
+]
 API_ACCESS_TOKEN = os.getenv("API_ACCESS_TOKEN", "")
 APP_ENV = os.getenv("APP_ENV", "development").lower()
 TMS_WEBHOOK_SECRET = os.getenv("TMS_WEBHOOK_SECRET", "")
@@ -45,7 +49,10 @@ EXOTEL_API_TOKEN = os.getenv("EXOTEL_API_TOKEN", "")
 EXOTEL_SID = os.getenv("EXOTEL_SID", "")
 EXOTEL_CALLER_ID = os.getenv("EXOTEL_CALLER_ID", "")
 
-DATABASE_PATH = os.getenv("DATABASE_PATH", "dellivery.db")
+DATABASE_PATH = os.getenv("DATABASE_PATH", "").strip()
+if not DATABASE_PATH:
+    volume_path = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+    DATABASE_PATH = str(Path(volume_path) / "dellivery.db") if volume_path else "dellivery.db"
 EVAL_ENABLED = os.getenv("EVAL_ENABLED", "false").lower() == "true"
 
 # LLM configuration

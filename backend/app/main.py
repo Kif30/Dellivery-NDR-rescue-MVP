@@ -42,6 +42,7 @@ async def lifespan(_app: FastAPI):
     if APP_ENV not in ("development", "dev", "local", "test") and not API_ACCESS_TOKEN:
         log.warning("API_ACCESS_TOKEN is empty while APP_ENV=%s; refusing open operations access", APP_ENV)
     store.init_db()
+    log.info("SQLite database initialized at %s", store.DB_PATH)
     yield
 
 
@@ -249,6 +250,11 @@ async def process_message(cid, text):
         safe_replies.append({"text": str(reply)})
     store.add_timeline(conv["awb"], "message_exchanged", {"conversation_id": cid, "customer_text_masked": mask_pii(text), "reply_count": len(safe_replies)})
     return safe_replies
+
+@app.get("/")
+def root():
+    return {"service": "Dellivery NDR Rescue API", "status": "ok", "health": "/health", "docs": "/docs"}
+
 
 @app.get("/health")
 def health(): return {"status": "ok"}

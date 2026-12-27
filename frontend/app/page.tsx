@@ -1,7 +1,8 @@
 'use client';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+const configuredApi = process.env.NEXT_PUBLIC_API_URL?.trim();
+const API = (configuredApi || (process.env.NODE_ENV === 'development' ? 'http://localhost:8000' : '')).replace(/\/+$/, '');
 const PAGE_SIZE = 20;
 
 type SectionId =
@@ -134,9 +135,19 @@ export default function Home() {
   const abortRef = useRef<AbortController | null>(null);
 
   const api = useCallback(async (path: string, init: RequestInit = {}) => {
+    if (!API) {
+      throw new Error('NEXT_PUBLIC_API_URL is not configured. Set it in Vercel and redeploy the frontend.');
+    }
     const headers = new Headers(init.headers);
     if (token) headers.set('Authorization', `Bearer ${token}`);
-    const response = await fetch(`${API}${path}`, { ...init, headers });
+    let response: Response;
+    try {
+      response = await fetch(`${API}${path}`, { ...init, headers });
+    } catch (e) {
+      if (e instanceof Error && e.name === 'AbortError') throw e;
+      const detail = e instanceof Error ? ` ${e.message}` : '';
+      throw new Error(`Could not reach backend at ${API}. Check the Railway public domain and FRONTEND_ORIGINS CORS setting.${detail}`);
+    }
     if (!response.ok) {
       let msg = `Request failed (${response.status})`;
       try {
