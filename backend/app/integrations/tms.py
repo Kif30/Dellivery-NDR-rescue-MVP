@@ -68,7 +68,7 @@ class TMSClient:
             return await self.request("GET", "/v1/ndr", params={"awb": awb})
         all_events, page = [], 1
         while page:
-            data = await self.request("GET", "/v1/ndr", params={"status": "open", "page": page, "per_page": 100})
+            data = await self.request("GET", "/v1/ndr", params={"status": "open", "page": page, "per_page": 50})
             items = data.get("items", data.get("ndr_events", data.get("data", []))) if isinstance(data, dict) else data
             if isinstance(items, dict): items = items.get("items", [])
             all_events.extend(items or [])

@@ -16,6 +16,10 @@ REASON_TEXT = {
     "wrong_address": "The delivery partner reported an address issue.",
     "not_ordered": "The order was marked as not recognised.",
     "refused": "The delivery was marked as refused.",
+    #actual tms reason codes
+    "customer_not_reachable": "We couldn't reach you during the delivery attempt.",
+    "future_delivery_requested": "A future delivery was requested.",
+    "cod_not_ready": "Cash payment was not ready during the delivery attempt.",
 }
 
 TRANSLATIONS = {
@@ -25,7 +29,37 @@ TRANSLATIONS = {
  "ta": {"hello":"வணக்கம் {name}. உங்கள் ஆர்டர் {awb} விநியோகிக்க முடியவில்லை. {reason} மீண்டும் விநியோகிக்க ஒரு தேதியும் நேரமும் தேர்வு செய்ய விரும்புகிறீர்களா? morning, afternoon அல்லது evening என பதிலளிக்கவும். நிறுத்த STOP என அனுப்பவும்.","slot":"தயவுசெய்து தேதியை YYYY-MM-DD வடிவிலும் நேரத்தை morning, afternoon அல்லது evening எனவும் அனுப்பவும்.","address":"சரியான முகவரி, நகரம், 6 இலக்க அஞ்சல் குறியீடு மற்றும் அருகிலுள்ள அடையாளத்தை அனுப்பவும்.","confirm":"நன்றி. உங்கள் கோரிக்கை பதிவு செய்யப்பட்டு விநியோக அமைப்பில் புதுப்பிக்கப்பட்டது.","refuse":"சரி. மீண்டும் விநியோக முயற்சி ஏற்பாடு செய்யமாட்டோம். நன்றி.","stop":"தானியங்கி செய்திகளிலிருந்து விலகியுள்ளீர்கள்.","clarify":"மீண்டும் விநியோகம், முகவரி திருத்தம், முன்பணம் அல்லது மறுப்பு ஆகியவற்றில் எது வேண்டும்?"}
 }
 
-
+# Reason-specific messages in the customer's preferred language.
+REASON_TRANSLATIONS = {
+    "en": {
+        "customer_not_reachable": "We couldn't reach you during delivery.",
+        "address_issue": "There was an issue with your delivery address.",
+        "future_delivery_requested": "A future delivery was requested.",
+        "refused": "The delivery was marked as refused.",
+        "cod_not_ready": "Cash payment was not ready during delivery.",
+    },
+    "hi": {
+        "customer_not_reachable": "डिलीवरी के समय आपसे संपर्क नहीं हो पाया।",
+        "address_issue": "आपके डिलीवरी पते में समस्या बताई गई है।",
+        "future_delivery_requested": "आपने बाद में डिलीवरी का अनुरोध किया था।",
+        "refused": "डिलीवरी लेने से मना किया गया था।",
+        "cod_not_ready": "डिलीवरी के समय नकद भुगतान तैयार नहीं था।",
+    },
+    "hinglish": {
+        "customer_not_reachable": "Delivery ke time aapse contact nahi ho paya.",
+        "address_issue": "Aapke delivery address mein problem report hui hai.",
+        "future_delivery_requested": "Aapne future delivery request ki thi.",
+        "refused": "Delivery receive karne se mana kiya gaya tha.",
+        "cod_not_ready": "Delivery ke time cash payment ready nahi tha.",
+    },
+    "ta": {
+        "customer_not_reachable": "விநியோக நேரத்தில் உங்களைத் தொடர்புகொள்ள முடியவில்லை.",
+        "address_issue": "உங்கள் விநியோக முகவரியில் சிக்கல் உள்ளது.",
+        "future_delivery_requested": "பின்னர் விநியோகிக்கக் கோரிக்கை விடுக்கப்பட்டது.",
+        "refused": "விநியோகத்தைப் பெற மறுத்ததாகப் பதிவு செய்யப்பட்டுள்ளது.",
+        "cod_not_ready": "விநியோக நேரத்தில் பணம் தயாராக இல்லை.",
+    },
+}
 def detect_language(text, fallback="en"):
     if re.search(r'[அ-ஹ]', text): return "ta"
     if re.search(r'[\u0900-\u097F]', text): return "hi"
@@ -42,11 +76,37 @@ def norm_reason(event):
 
 
 def start_message(event, language):
-    t = TRANSLATIONS[language]
-    name = str(event.get("customer_name") or "there")
+    # Get the translations for the customer's preferred language.
+    # Fall back to English if the language is unsupported.
+    t = TRANSLATIONS.get(language, TRANSLATIONS["en"])
+
+    # Extract customer information from the nested TMS response.
+    customer = event.get("customer") or {}
+    name = str(customer.get("name") or event.get("customer_name") or "there")
+
+    # Extract shipment tracking number.
     awb = str(event.get("awb") or event.get("tracking_number") or "your shipment")
-    reason = REASON_TEXT.get(norm_reason(event), "The delivery attempt was unsuccessful.")
-    return t["hello"].format(name=name, awb=awb, reason=reason)
+
+    # Identify the actual NDR reason.
+    reason_code = norm_reason(event)
+
+    # Select the reason message in the customer's language.
+    language_reasons = REASON_TRANSLATIONS.get(
+        language,
+        REASON_TRANSLATIONS["en"]
+    )
+
+    reason = language_reasons.get(
+        reason_code,
+        "The delivery attempt was unsuccessful."
+    )
+
+    # Construct the final personalised greeting.
+    return t["hello"].format(
+        name=name,
+        awb=awb,
+        reason=reason
+    )
 
 
 def parse_date(text):

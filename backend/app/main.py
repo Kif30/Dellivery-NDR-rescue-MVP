@@ -95,7 +95,8 @@ async def eval_start(body: StartRequest):
     event = extract_event(data, body.awb)
     if not event: raise HTTPException(404, "No NDR event found for this AWB")
     cid = str(uuid.uuid4())
-    raw_lang = str(event.get("language", "en")).lower()
+    customer = event.get("customer") or {} # Customer information is nested in the actual TMS NDR response.
+    raw_lang = str(customer.get("preferred_language", "en")).lower() # Read the customer's preferred language from the correct field.
     lang_aliases = {"hindi":"hi", "hi":"hi", "tamil":"ta", "ta":"ta", "hinglish":"hinglish", "english":"en", "en":"en"}
     lang = lang_aliases.get(raw_lang, detect_language(raw_lang))
     reason = str(event.get("reason_code", event.get("reason", "unknown")))
