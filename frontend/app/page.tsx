@@ -1,8 +1,8 @@
 'use client';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { buildAuthHeaders, persistStoredToken, readStoredToken } from './auth';
 
 const API = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000').replace(/\/+$/, '');
-const TOKEN_STORAGE_KEY = 'dellivery_dashboard_token';
 const PAGE_SIZE = 20;
 
 type SectionId =
@@ -136,11 +136,19 @@ export default function Home() {
   const [confirmModal, setConfirmModal] = useState<ConfirmModal | null>(null);
   const refreshSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const tokenRef = useRef('');
 
   const api = useCallback(async (path: string, init: RequestInit = {}) => {
-    const headers = new Headers(init.headers);
-    const cleanToken = token.trim();
-    if (cleanToken) headers.set('Authorization', `Bearer ${cleanToken}`);
+    // Always read the latest token from ref, React state, or sessionStorage to prevent stale closures.
+    const effectiveToken = tokenRef.current || token || readStoredToken();
+    const { headers, hasToken, hasNonEmptyToken, hasAuthHeader } = buildAuthHeaders(effectiveToken, init.headers);
+    console.debug('[auth] request', {
+      path,
+      method: init.method || 'GET',
+      hasToken,
+      hasNonEmptyToken,
+      hasAuthHeader,
+    });
     const response = await fetch(`${API}${path}`, { ...init, headers });
     if (!response.ok) {
       let msg = `Request failed (${response.status})`;
@@ -162,26 +170,22 @@ export default function Home() {
   }, [token]);
 
   const saveToken = useCallback((value: string) => {
-    const clean = value.trim();
+    const clean = persistStoredToken(value);
+    tokenRef.current = clean;
     setToken(clean);
     setTokenDraft(clean);
     setAuthRequired(false);
     setError('');
-    try {
-      if (clean) sessionStorage.setItem(TOKEN_STORAGE_KEY, clean);
-      else sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-    } catch {}
     setNotice(clean ? 'Access token saved for this browser tab session.' : 'Access token cleared.');
   }, []);
 
   useEffect(() => {
-    try {
-      const saved = (sessionStorage.getItem(TOKEN_STORAGE_KEY) || '').trim();
-      if (saved) {
-        setToken(saved);
-        setTokenDraft(saved);
-      }
-    } catch {}
+    const saved = readStoredToken();
+    tokenRef.current = saved;
+    if (saved) {
+      setToken(saved);
+      setTokenDraft(saved);
+    }
     setAuthReady(true);
   }, []);
 
