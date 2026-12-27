@@ -5,9 +5,12 @@ validated deterministic operations, never direct model tool calls.
 """
 import json
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from app.db import store
+from app.integrations.llm import classify_message
+
 
 REASON_TEXT = {
     "unreachable": "We couldn't reach you during the delivery attempt.",
@@ -114,11 +117,61 @@ def parse_date(text):
     if not match: return None
     try:
         d = date.fromisoformat(match.group(1))
-        if d < date.today() or d > date.today() + timedelta(days=3) or d.weekday() == 6: return None
+        today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+
+        if d < today or d > today + timedelta(days=3) or d.weekday() == 6:
+            return None
         return d.isoformat()
     except ValueError: return None
 
+def resolve_delivery_date(date_text):
+    """
+    Convert common relative date expressions into YYYY-MM-DD.
 
+    All date calculations use Indian Standard Time.
+    """
+
+    if not date_text:
+        return None
+
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    value = str(date_text).strip().lower()
+
+    # Handle explicit ISO dates.
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        parsed = None
+
+    if parsed is not None:
+        target = parsed
+
+    # Handle common relative date expressions.
+    elif value in ("today", "आज", "இன்று"):
+        target = today
+
+    elif value in ("tomorrow", "कल", "நாளை"):
+        target = today + timedelta(days=1)
+
+    elif value in (
+        "day after tomorrow",
+        "परसों",
+        "நாளை மறுநாள்",
+    ):
+        target = today + timedelta(days=2)
+
+    else:
+        return None
+
+    # Challenge restrictions: today through three days ahead.
+    if target < today or target > today + timedelta(days=3):
+        return None
+
+    # Sunday reattempts are prohibited.
+    if target.weekday() == 6:
+        return None
+
+    return target.isoformat()
 def detect_intent(text):
     s = text.lower().strip()
     if s == "stop" or s.startswith("stop "): return "stop"
@@ -131,6 +184,74 @@ def detect_intent(text):
     if any(x in s for x in ["yes", "haan", "हाँ", "ஆம்", "ok", "okay", "sure"]): return "yes"
     return "unknown"
 
+def get_intent_details(text, language, current_state):
+    """
+    Return the intent together with any extracted delivery date and slot.
+    """
+
+    deterministic_intent = detect_intent(text)
+
+    # Safety-critical and straightforward intents stay deterministic.
+    if deterministic_intent in ("stop", "no", "yes", "refuse", "abuse",
+                                "address", "prepaid"):
+        return {
+            "intent": deterministic_intent,
+            "date_text": None,
+            "slot": None,
+        }
+
+    # Groq is useful for extracting dates and slots from natural language.
+    # This also handles messages that the keyword detector cannot understand.
+    if deterministic_intent in ("reattempt", "unknown"):
+        try:
+            result = classify_message(mask_pii(text), language)
+
+            if not isinstance(result, dict):
+                raise ValueError("Invalid classifier response")
+
+            confidence = result.get("confidence", 0)
+            if not isinstance(confidence, (int, float)):
+                raise ValueError("Invalid confidence")
+
+            if not 0 <= confidence <= 1 or confidence < 0.75:
+                return {
+                    "intent": deterministic_intent if deterministic_intent == "reattempt" else "unknown",
+                    "date_text": None,
+                    "slot": None,
+                }
+
+            mapping = {
+                "reschedule": "reattempt",
+                "address": "address",
+                "prepaid": "prepaid",
+                "refuse": "refuse",
+                "stop": "stop",
+                "abuse": "abuse",
+            }
+
+            return {
+                "intent": mapping.get(result.get("intent"), "unknown"),
+                "date_text": result.get("date_text"),
+                "slot": result.get("slot"),
+            }
+
+        except Exception:
+            return {
+                "intent": deterministic_intent if deterministic_intent == "reattempt" else "unknown",
+                "date_text": None,
+                "slot": None,
+            }
+
+    return {
+        "intent": deterministic_intent,
+        "date_text": None,
+        "slot": None,
+    }
+
+
+def get_intent(text, language, current_state):
+    """Backward-compatible intent-only helper."""
+    return get_intent_details(text, language, current_state)["intent"]
 
 def mask_pii(text):
     text = re.sub(r'\b[6-9]\d{9}\b', '[PHONE]', text)
@@ -144,11 +265,19 @@ def response(cid, text):
     lang = detect_language(text, conv["language"])
     store.update_conversation(cid, language=lang)
     t = TRANSLATIONS[lang]
-    if conv["opted_out"]: return []
-    if text.strip().lower() == "stop" or text.strip().lower().startswith("stop "):
-        store.update_conversation(cid, opted_out=1, state="opted_out")
+    if conv["opted_out"]:
+        return []
+
+    intent_details = get_intent_details(text, lang, conv["state"])
+    intent = intent_details["intent"]
+
+    if intent == "stop":
+        store.update_conversation(
+            cid,
+            opted_out=1,
+            state="opted_out"
+        )
         return [t["stop"]]
-    intent = detect_intent(text)
     if intent == "abuse":
         store.update_conversation(cid, state="closed_abuse")
         return [t["refuse"]]
@@ -185,13 +314,65 @@ def response(cid, text):
     if intent == "yes" and conv["state"] == "awaiting_prepaid_confirmation":
         return [{"__action":"payment-mode","payload":{"mode":"prepaid"}}]
     if intent == "reattempt":
-        d = parse_date(text)
-        slot = next((s for s in ["morning", "afternoon", "evening"] if s in text.lower()), None)
+
+        # Recover any previously saved delivery preferences.
+        previous = json.loads(conv["outcome_json"] or "{}")
+
+        # Resolve the date from the current message first.
+        d = (
+            resolve_delivery_date(intent_details.get("date_text"))
+            or parse_date(text)
+            or previous.get("date")
+        )
+
+        # Resolve the slot from the current message first.
+        slot = intent_details.get("slot")
+
+        if slot not in ("morning", "afternoon", "evening"):
+            slot = next(
+                (
+                    s for s in ("morning", "afternoon", "evening")
+                    if s in text.lower()
+                ),
+                None
+            )
+
+        # Preserve any previously collected slot.
+        if not slot:
+            slot = previous.get("slot")
+
+        # Save incomplete preferences instead of losing them.
         if not d or not slot:
-            store.update_conversation(cid, state="awaiting_slot")
+
+            pending = {
+                "type": "reattempt_pending",
+                "date": d,
+                "slot": slot
+            }
+
+            store.update_conversation(
+                cid,
+                state="awaiting_slot",
+                outcome_json=json.dumps(pending)
+            )
+
             return [t["slot"]]
-        store.update_conversation(cid, state="awaiting_slot_confirmation", outcome_json=json.dumps({"type":"reattempt_pending","date":d,"slot":slot}))
-        return [f"Please confirm: should we schedule delivery on {d} in the {slot} slot? Reply YES or NO."]
+
+        # Both values are available. Ask for explicit confirmation.
+        store.update_conversation(
+            cid,
+            state="awaiting_slot_confirmation",
+            outcome_json=json.dumps({
+                "type": "reattempt_pending",
+                "date": d,
+                "slot": slot
+            })
+        )
+
+        return [
+            f"Please confirm: should we schedule delivery on {d} "
+            f"in the {slot} slot? Reply YES or NO."
+        ]
     if intent == "yes" and conv["state"] == "awaiting_slot_confirmation":
         outcome = json.loads(conv["outcome_json"] or "{}")
         return [{"__action":"reattempt","payload":{"date":outcome["date"],"slot":outcome["slot"],"note":"Customer confirmed via rescue chat"}}]
