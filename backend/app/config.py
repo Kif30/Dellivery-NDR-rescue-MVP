@@ -14,8 +14,13 @@ TMS_BASE_URL = os.getenv(
     "https://d2fx6o52qv8n2b.cloudfront.net"
 ).rstrip("/")
 TMS_API_KEY = os.getenv("TMS_API_KEY", "")
-FRONTEND_ORIGINS = [origin.strip() for origin in os.getenv("FRONTEND_ORIGINS", "http://localhost:3000").split(",") if origin.strip()]
-API_ACCESS_TOKEN = os.getenv("API_ACCESS_TOKEN", "")
+FRONTEND_ORIGINS = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv("FRONTEND_ORIGINS", "http://localhost:3000").split(",")
+    if origin.strip()
+]
+FRONTEND_ORIGIN_REGEX = os.getenv("FRONTEND_ORIGIN_REGEX", "").strip() or None
+API_ACCESS_TOKEN = os.getenv("API_ACCESS_TOKEN", "").strip()
 APP_ENV = os.getenv("APP_ENV", "development").lower()
 TMS_WEBHOOK_SECRET = os.getenv("TMS_WEBHOOK_SECRET", "")
 DATA_RETENTION_DAYS = int(os.getenv("DATA_RETENTION_DAYS", "0"))

@@ -17,7 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
-from app.config import (EVAL_ENABLED, FRONTEND_ORIGINS, API_ACCESS_TOKEN, APP_ENV, TMS_API_KEY, GROQ_API_KEY,
+from app.config import (EVAL_ENABLED, FRONTEND_ORIGINS, FRONTEND_ORIGIN_REGEX, API_ACCESS_TOKEN, APP_ENV, TMS_API_KEY, GROQ_API_KEY,
                         TMS_WEBHOOK_SECRET, DATA_RETENTION_DAYS, MESSAGING_PROVIDER, VOICE_PROVIDER,
                         VOICE_MAX_ATTEMPTS_PER_CONVERSATION, VOICE_REQUIRE_CONSENT, VOICE_DND_CHECK_ENABLED,
                         VOICE_CALL_WINDOW_START_HOUR, VOICE_CALL_WINDOW_END_HOUR,
@@ -52,7 +52,6 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Dellivery NDR Rescue", version="0.1.0", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=FRONTEND_ORIGINS, allow_credentials=True, allow_methods=["GET", "POST", "PUT"], allow_headers=["Content-Type", "Authorization", "X-Operator-Id"])
 
 
 @app.middleware("http")
@@ -65,12 +64,30 @@ async def protect_operations(request: Request, call_next):
         if API_ACCESS_TOKEN:
             supplied = request.headers.get("Authorization", "")
             expected = f"Bearer {API_ACCESS_TOKEN}"
+            has_header = bool(supplied)
+            has_bearer = supplied.startswith("Bearer ")
+            has_non_empty = len(supplied[7:].strip()) > 0 if has_bearer else False
             if not hmac.compare_digest(supplied, expected):
+                log.warning(
+                    "auth_rejected path=%s method=%s has_auth_header=%s has_bearer_prefix=%s has_non_empty_token=%s",
+                    path, request.method, has_header, has_bearer, has_non_empty,
+                )
                 return JSONResponse({"detail": "Unauthorized"}, status_code=401)
     response_obj = await call_next(request)
     if response_obj.status_code >= 400:
         API_STATS["errors"] += 1
     return response_obj
+
+
+# Add CORSMiddleware LAST so it wraps OUTERMOST around protect_operations and handles OPTIONS first.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=FRONTEND_ORIGINS,
+    allow_origin_regex=FRONTEND_ORIGIN_REGEX,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Operator-Id"],
+)
 
 class StartRequest(BaseModel):
     awb: str = Field(min_length=3, max_length=100)
