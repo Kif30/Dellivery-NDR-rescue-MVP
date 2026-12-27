@@ -44,6 +44,9 @@ async def lifespan(_app: FastAPI):
         log.warning("API_ACCESS_TOKEN is empty while APP_ENV=%s; refusing open operations access", APP_ENV)
     try:
         store.init_db()
+        recovered = store.recover_stale_sync_jobs()
+        if recovered:
+            log.warning("Recovered %d stale running sync job(s) from previous process", recovered)
     except Exception:
         log.exception("Database initialization failed for db_path=%s", store.DB_PATH)
         raise
@@ -353,44 +356,149 @@ async def start_conversation(body: StartRequest):
     return _create_conversation_from_event(event, body.awb)
 
 
-@app.post("/api/ndr/sync")
-async def sync_ndrs():
-    """Fetch open NDRs from the TMS API and persist any newly discovered shipments idempotently."""
+def _persist_ndr_batch(events, seen_keys):
+    new_awbs = []
+    processed = 0
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        awb = str(event.get("awb") or event.get("tracking_number") or "").strip()
+        if not awb:
+            continue
+        processed += 1
+        ndr_id = str(event.get("ndr_id") or event.get("id") or "").strip() or None
+        dedupe_key = ("ndr", ndr_id) if ndr_id else ("awb", awb)
+        if dedupe_key in seen_keys:
+            continue
+        seen_keys.add(dedupe_key)
+        if _find_existing_conversation(awb, ndr_id):
+            continue
+        try:
+            _create_conversation_from_event(event, awb)
+            new_awbs.append(awb)
+        except sqlite3.IntegrityError:
+            continue
+        except HTTPException as exc:
+            if exc.status_code == 409:
+                continue
+            raise
+    return processed, new_awbs
+
+
+_sync_tasks: dict[str, asyncio.Task] = {}
+
+
+async def _run_sync_job(job_id: str):
+    """Fetch open TMS NDR pages sequentially and persist each page incrementally."""
     async with _sync_lock:
         client = TMSClient()
-        try:
-            events = await client.get_ndr()
-        except Exception as exc:
-            log.warning("TMS NDR sync failed error_type=%s", type(exc).__name__)
-            raise HTTPException(502, f"TMS sync failed: {type(exc).__name__}")
-        if not isinstance(events, list):
-            events = [events] if events else []
-        new_awbs = []
         seen_keys = set()
-        for event in events:
-            if not isinstance(event, dict):
-                continue
-            awb = str(event.get("awb") or event.get("tracking_number") or "").strip()
-            if not awb:
-                continue
-            ndr_id = str(event.get("ndr_id") or event.get("id") or "").strip() or None
-            dedupe_key = ("ndr", ndr_id) if ndr_id else ("awb", awb)
-            if dedupe_key in seen_keys:
-                continue
-            seen_keys.add(dedupe_key)
-            if _find_existing_conversation(awb, ndr_id):
-                continue
-            try:
-                _create_conversation_from_event(event, awb)
-                new_awbs.append(awb)
-            except sqlite3.IntegrityError:
-                continue
-            except HTTPException as exc:
-                if exc.status_code == 409:
-                    continue
-                raise
-        log.info("ndr_sync total_open=%d newly_synced=%d", len(events), len(new_awbs))
-        return {"synced": len(new_awbs), "total_open_ndrs": len(events), "new_awbs": new_awbs}
+        pages_fetched = 0
+        total_processed = 0
+        saved_awbs = []
+        errors = []
+        page = 1
+
+        try:
+            if hasattr(client, "fetch_ndr_page"):
+                while page:
+                    store.update_sync_job(job_id, current_page=page)
+                    try:
+                        items, next_page = await client.fetch_ndr_page(page=page, per_page=50)
+                    except Exception as exc:
+                        err_msg = f"{type(exc).__name__}"
+                        log.warning("ndr_sync_page_failed job=%s page=%s error=%s", job_id, page, err_msg)
+                        errors.append({"page": page, "error": err_msg})
+                        store.update_sync_job(job_id, errors_json=json.dumps(errors))
+                        # Stop pagination on page-1 failure or after unrecoverable fetch failure
+                        break
+                    pages_fetched += 1
+                    processed, new_awbs = _persist_ndr_batch(items, seen_keys)
+                    total_processed += processed
+                    saved_awbs.extend(new_awbs)
+                    store.update_sync_job(
+                        job_id,
+                        pages_fetched=pages_fetched,
+                        records_processed=total_processed,
+                        records_saved=len(saved_awbs),
+                        current_page=next_page or page,
+                        new_awbs_json=json.dumps(saved_awbs[-100:]),
+                    )
+                    page = next_page
+            else:
+                events = await client.get_ndr()
+                if not isinstance(events, list):
+                    events = [events] if events else []
+                pages_fetched = 1
+                total_processed, new_awbs = _persist_ndr_batch(events, seen_keys)
+                saved_awbs.extend(new_awbs)
+                store.update_sync_job(
+                    job_id,
+                    pages_fetched=pages_fetched,
+                    records_processed=total_processed,
+                    records_saved=len(saved_awbs),
+                    new_awbs_json=json.dumps(saved_awbs[-100:]),
+                )
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}"
+            log.warning("ndr_sync_job_failed job=%s error=%s", job_id, err_msg)
+            errors.append({"page": page, "error": err_msg})
+
+        if errors and pages_fetched == 0:
+            final_status = "failed"
+        elif errors:
+            final_status = "completed_with_errors"
+        else:
+            final_status = "completed"
+
+        store.update_sync_job(
+            job_id,
+            status=final_status,
+            pages_fetched=pages_fetched,
+            records_processed=total_processed,
+            records_saved=len(saved_awbs),
+            errors_json=json.dumps(errors),
+            new_awbs_json=json.dumps(saved_awbs[-100:]),
+            finished_at=store.now_iso(),
+        )
+        _sync_tasks.pop(job_id, None)
+        log.info(
+            "ndr_sync_finished job=%s status=%s pages=%d processed=%d saved=%d errors=%d",
+            job_id, final_status, pages_fetched, total_processed, len(saved_awbs), len(errors),
+        )
+
+
+@app.post("/api/ndr/sync", status_code=202)
+async def sync_ndrs():
+    """Start a background NDR sync job and return immediately with HTTP 202 and job_id."""
+    active = store.get_active_sync_job()
+    if active:
+        return JSONResponse(
+            {"job_id": active["job_id"], "status": active["status"], "already_running": True},
+            status_code=202,
+        )
+    job_id = str(uuid.uuid4())
+    store.create_sync_job(job_id)
+    task = asyncio.create_task(_run_sync_job(job_id))
+    _sync_tasks[job_id] = task
+    return JSONResponse(
+        {"job_id": job_id, "status": "running", "already_running": False},
+        status_code=202,
+    )
+
+
+@app.get("/api/ndr/sync/status")
+def sync_status_latest():
+    job = store.get_latest_sync_job()
+    return job or {"status": "idle", "pages_fetched": 0, "records_processed": 0, "records_saved": 0, "errors": []}
+
+
+@app.get("/api/ndr/sync/status/{job_id}")
+def sync_status(job_id: str):
+    job = store.get_sync_job(job_id)
+    if not job:
+        raise HTTPException(404, "Sync job not found")
+    return job
 
 
 REMINDER_TEXT = {

@@ -154,6 +154,40 @@ class TMSClient:
 
         raise RuntimeError("TMS request exhausted retries")
 
+    async def fetch_ndr_page(self, page: int = 1, per_page: int = 50):
+        """Fetch a single page of open NDRs and return (items, next_page)."""
+        data = await self.request(
+            "GET",
+            "/v1/ndr",
+            params={
+                "status": "open",
+                "page": page,
+                "per_page": per_page,
+            },
+        )
+        if isinstance(data, dict):
+            items = data.get(
+                "items",
+                data.get("ndr_events", data.get("data", [])),
+            )
+        else:
+            items = data
+
+        if isinstance(items, dict):
+            nested_next = items.get("next_page")
+            items = items.get("items", [])
+        else:
+            nested_next = None
+
+        next_page = None
+        if isinstance(data, dict):
+            pagination = data.get("pagination") or data.get("meta") or {}
+            next_page = data.get("next_page") or nested_next or (pagination.get("next_page") if isinstance(pagination, dict) else None)
+            if not next_page and (data.get("has_more") is True or (isinstance(pagination, dict) and pagination.get("has_more") is True)):
+                next_page = page + 1
+        next_page = next_page if next_page and next_page != page else None
+        return (items or []), next_page
+
     async def get_ndr(self, awb=None):
         """Fetch one NDR or retrieve all open NDRs through pagination."""
 
@@ -168,39 +202,8 @@ class TMSClient:
         page = 1
 
         while page:
-            data = await self.request(
-                "GET",
-                "/v1/ndr",
-                params={
-                    "status": "open",
-                    "page": page,
-                    "per_page": 50,
-                },
-            )
-
-            if isinstance(data, dict):
-                items = data.get(
-                    "items",
-                    data.get("ndr_events", data.get("data", [])),
-                )
-            else:
-                items = data
-
-            if isinstance(items, dict):
-                nested_next = items.get("next_page")
-                items = items.get("items", [])
-            else:
-                nested_next = None
-
-            all_events.extend(items or [])
-
-            next_page = None
-            if isinstance(data, dict):
-                pagination = data.get("pagination") or data.get("meta") or {}
-                next_page = data.get("next_page") or nested_next or (pagination.get("next_page") if isinstance(pagination, dict) else None)
-                if not next_page and (data.get("has_more") is True or (isinstance(pagination, dict) and pagination.get("has_more") is True)):
-                    next_page = page + 1
-            page = next_page if next_page and next_page != page else None
+            items, page = await self.fetch_ndr_page(page=page, per_page=50)
+            all_events.extend(items)
 
         return all_events
 

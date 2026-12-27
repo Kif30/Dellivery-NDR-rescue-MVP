@@ -17,6 +17,10 @@ def setup_db(monkeypatch, tmp_path):
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "audit_fixes.db")
     monkeypatch.setattr(main, "APP_ENV", "test")
     monkeypatch.setattr(main, "API_ACCESS_TOKEN", "")
+    monkeypatch.setattr(main, "VOICE_PROVIDER", "mock")
+    monkeypatch.setattr(voice, "VOICE_PROVIDER", "mock")
+    monkeypatch.setattr(voice, "VOICE_WEBHOOK_SECRET", "")
+    monkeypatch.setattr(main, "is_within_calling_window", lambda: True)
     store.init_db()
 
 

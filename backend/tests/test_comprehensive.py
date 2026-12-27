@@ -275,8 +275,12 @@ def test_ndr_sync_fetches_fresh_tms_records_and_deduplicates(monkeypatch, tmp_pa
 
     # First sync creates 1 conversation
     r1 = client.post("/api/ndr/sync")
-    assert r1.status_code == 200
-    assert r1.json() == {"synced": 1, "total_open_ndrs": 1, "new_awbs": ["AWB-SYNC-1"]}
+    assert r1.status_code == 202
+    s1 = client.get(f"/api/ndr/sync/status/{r1.json()['job_id']}").json()
+    assert s1["status"] == "completed"
+    assert s1["records_saved"] == 1
+    assert s1["records_processed"] == 1
+    assert s1["new_awbs"] == ["AWB-SYNC-1"]
 
     convs1 = client.get("/api/conversations").json()
     assert len(convs1) == 1
@@ -285,8 +289,12 @@ def test_ndr_sync_fetches_fresh_tms_records_and_deduplicates(monkeypatch, tmp_pa
 
     # Second sync does not duplicate AWB-SYNC-1 and adds AWB-SYNC-2
     r2 = client.post("/api/ndr/sync")
-    assert r2.status_code == 200
-    assert r2.json() == {"synced": 1, "total_open_ndrs": 2, "new_awbs": ["AWB-SYNC-2"]}
+    assert r2.status_code == 202
+    s2 = client.get(f"/api/ndr/sync/status/{r2.json()['job_id']}").json()
+    assert s2["status"] == "completed"
+    assert s2["records_saved"] == 1
+    assert s2["records_processed"] == 2
+    assert s2["new_awbs"] == ["AWB-SYNC-2"]
 
     convs2 = client.get("/api/conversations").json()
     assert {c["awb"] for c in convs2} == {"AWB-SYNC-1", "AWB-SYNC-2"}
@@ -305,8 +313,10 @@ def test_ndr_sync_returns_502_on_tms_error(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "TMSClient", FailingTMS)
     client = TestClient(main.app)
     resp = client.post("/api/ndr/sync")
-    assert resp.status_code == 502
-    assert "TMS_API_KEY" not in resp.text
+    assert resp.status_code == 202
+    status = client.get(f"/api/ndr/sync/status/{resp.json()['job_id']}").json()
+    assert status["status"] == "failed"
+    assert "TMS_API_KEY" not in json.dumps(status)
 
 
 def test_newly_synced_ndr_appears_first_in_default_queue(monkeypatch, tmp_path):
@@ -342,8 +352,9 @@ def test_newly_synced_ndr_appears_first_in_default_queue(monkeypatch, tmp_path):
     client = TestClient(main.app)
 
     sync_resp = client.post("/api/ndr/sync")
-    assert sync_resp.status_code == 200
-    assert sync_resp.json()["synced"] == 2
+    assert sync_resp.status_code == 202
+    status = client.get(f"/api/ndr/sync/status/{sync_resp.json()['job_id']}").json()
+    assert status["records_saved"] == 2
 
     queue = client.get("/api/conversations").json()
     assert [row["awb"] for row in queue] == ["AWB-NEWEST", "AWB-MID", "AWB-OLD"]
@@ -365,10 +376,15 @@ def test_concurrent_sync_and_cross_page_duplicates_are_idempotent(monkeypatch, t
     monkeypatch.setattr(main, "TMSClient", FakeTMS)
 
     async def run_concurrent():
-        return await asyncio.gather(main.sync_ndrs(), main.sync_ndrs())
+        r1, r2 = await asyncio.gather(main.sync_ndrs(), main.sync_ndrs())
+        tasks = list(main._sync_tasks.values())
+        if tasks:
+            await asyncio.gather(*tasks)
+        return json.loads(r1.body), json.loads(r2.body)
 
-    r1, r2 = asyncio.run(run_concurrent())
-    assert r1["synced"] + r2["synced"] == 1
+    b1, b2 = asyncio.run(run_concurrent())
+    assert b1["job_id"] == b2["job_id"]
+    assert {b1["already_running"], b2["already_running"]} == {False, True}
     assert len(store.list_conversations()) == 1
 
 
@@ -387,8 +403,8 @@ def test_same_awb_with_distinct_ndr_ids_is_not_merged(monkeypatch, tmp_path):
     client = TestClient(main.app)
 
     res = client.post("/api/ndr/sync")
-    assert res.status_code == 200
-    assert res.json()["synced"] == 2
+    assert res.status_code == 202
+    assert client.get(f"/api/ndr/sync/status/{res.json()['job_id']}").json()["records_saved"] == 2
 
     rows = client.get("/api/conversations").json()
     assert len(rows) == 2
@@ -551,7 +567,9 @@ def test_sync_persists_shipment_metadata(monkeypatch, tmp_path):
 
     monkeypatch.setattr(main, "TMSClient", FakeTMS)
     client = TestClient(main.app)
-    assert client.post("/api/ndr/sync").status_code == 200
+    r = client.post("/api/ndr/sync")
+    assert r.status_code == 202
+    assert client.get(f"/api/ndr/sync/status/{r.json()['job_id']}").json()["records_saved"] == 1
     row = client.get("/api/conversations").json()[0]
     assert row["customer_name"] == "Priya Nair"
     assert row["payment_mode"] == "COD"

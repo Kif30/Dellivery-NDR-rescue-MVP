@@ -20,6 +20,11 @@ def setup_db(monkeypatch, tmp_path):
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "full.db")
     monkeypatch.setattr(main, "APP_ENV", "test")
     monkeypatch.setattr(main, "API_ACCESS_TOKEN", "")
+    from app.integrations import voice as voice_mod
+    monkeypatch.setattr(main, "VOICE_PROVIDER", "mock")
+    monkeypatch.setattr(voice_mod, "VOICE_PROVIDER", "mock")
+    monkeypatch.setattr(voice_mod, "VOICE_WEBHOOK_SECRET", "")
+    monkeypatch.setattr(main, "is_within_calling_window", lambda: True)
     store.init_db()
 
 

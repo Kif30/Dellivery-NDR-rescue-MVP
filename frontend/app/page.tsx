@@ -137,6 +137,8 @@ export default function Home() {
   const refreshSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const tokenRef = useRef('');
+  const syncPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [syncJob, setSyncJob] = useState<any>(null);
 
   const api = useCallback(async (path: string, init: RequestInit = {}) => {
     // Always read the latest token from ref, React state, or sessionStorage to prevent stale closures.
@@ -189,53 +191,90 @@ export default function Home() {
     setAuthReady(true);
   }, []);
 
+  const loadDashboardData = useCallback(async (signal?: AbortSignal) => {
+    const ovParams = new URLSearchParams({ preset: ovPreset });
+    if (ovPreset === 'custom') {
+      if (ovStart) ovParams.set('start_date', ovStart);
+      if (ovEnd) ovParams.set('end_date', ovEnd);
+    }
+    const [conversations, summary, brandList, analyticsData, overviewData] = await Promise.all([
+      api('/api/conversations', { signal }),
+      api('/api/metrics', { signal }),
+      api('/api/brands', { signal }),
+      api('/api/analytics', { signal }),
+      api(`/api/overview?${ovParams}`, { signal }),
+    ]);
+    setRows(Array.isArray(conversations) ? conversations : []);
+    setMetrics(summary || {});
+    setBrands(Array.isArray(brandList) ? brandList : []);
+    setAnalytics(analyticsData);
+    setOverview(overviewData);
+    setLastSynced(new Date().toLocaleTimeString('en-IN'));
+  }, [api, ovPreset, ovStart, ovEnd]);
+
+  const pollSyncJob = useCallback((jobId: string) => {
+    if (syncPollRef.current) clearInterval(syncPollRef.current);
+    const check = async () => {
+      try {
+        const status = await api(`/api/ndr/sync/status/${jobId}`);
+        setSyncJob(status);
+        if (status.status !== 'running') {
+          if (syncPollRef.current) { clearInterval(syncPollRef.current); syncPollRef.current = null; }
+          setSyncing(false);
+          if (status.status === 'failed') {
+            setError(`NDR sync failed (${(status.errors || []).map((e: any) => e.error).join(', ') || 'check backend logs'}).`);
+          } else if (status.status === 'completed_with_errors') {
+            setNotice(`Sync partially completed: ${status.records_saved} new NDRs saved across ${status.pages_fetched} pages.`);
+            setError(`Some TMS pages failed (${status.errors.length}). Partial progress was saved.`);
+          } else {
+            setNotice(`Sync completed: ${status.records_saved} new NDR${status.records_saved === 1 ? '' : 's'} saved (${status.records_processed} processed across ${status.pages_fetched} pages).`);
+            setError('');
+          }
+          setPage(1);
+          await loadDashboardData();
+        }
+      } catch (e: any) {
+        if (syncPollRef.current) { clearInterval(syncPollRef.current); syncPollRef.current = null; }
+        setSyncing(false);
+        setError(e.message || 'Failed to check sync status.');
+      }
+    };
+    void check();
+    syncPollRef.current = setInterval(() => void check(), 2000);
+  }, [api, loadDashboardData]);
+
   const refresh = useCallback(async (syncTms = false) => {
     const seq = ++refreshSeqRef.current;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
-    if (syncTms) setSyncing(true);
-    let syncErr = '';
-    try {
-      if (syncTms) {
-        try {
-          const syncRes = await api('/api/ndr/sync', { method: 'POST', signal: controller.signal });
-          setNotice(syncRes.synced > 0
-            ? `Synced ${syncRes.synced} new NDR${syncRes.synced === 1 ? '' : 's'} from TMS (${syncRes.total_open_ndrs} open).`
-            : `TMS is up to date (${syncRes.total_open_ndrs} open NDRs checked).`);
-        } catch (e: any) {
-          if (e.name === 'AbortError') return;
-          syncErr = e.message;
+    if (syncTms) {
+      setSyncing(true);
+      setError('');
+      try {
+        const syncRes = await api('/api/ndr/sync', { method: 'POST', signal: controller.signal });
+        if (syncRes?.job_id) {
+          setSyncJob(syncRes);
+          setNotice(syncRes.already_running
+            ? 'A TMS sync job is already running. Showing live progress…'
+            : 'Background TMS sync started. Fetching pages incrementally…');
+          pollSyncJob(syncRes.job_id);
         }
+      } catch (e: any) {
+        if (e.name === 'AbortError') return;
+        setSyncing(false);
+        setError(e.message || 'Failed to start NDR sync.');
       }
-      const ovParams = new URLSearchParams({ preset: ovPreset });
-      if (ovPreset === 'custom') {
-        if (ovStart) ovParams.set('start_date', ovStart);
-        if (ovEnd) ovParams.set('end_date', ovEnd);
-      }
-      const [conversations, summary, brandList, analyticsData, overviewData] = await Promise.all([
-        api('/api/conversations', { signal: controller.signal }),
-        api('/api/metrics', { signal: controller.signal }),
-        api('/api/brands', { signal: controller.signal }),
-        api('/api/analytics', { signal: controller.signal }),
-        api(`/api/overview?${ovParams}`, { signal: controller.signal }),
-      ]);
+    }
+    try {
+      await loadDashboardData(controller.signal);
       if (seq !== refreshSeqRef.current) return;
-      setRows(Array.isArray(conversations) ? conversations : []);
-      setMetrics(summary || {});
-      setBrands(Array.isArray(brandList) ? brandList : []);
-      setAnalytics(analyticsData);
-      setOverview(overviewData);
-      setLastSynced(new Date().toLocaleTimeString('en-IN'));
-      setError(syncErr);
-      if (syncTms) setPage(1);
+      if (!syncTms) setError('');
     } catch (e: any) {
       if (e.name === 'AbortError') return;
-      if (seq === refreshSeqRef.current) setError(e.message);
-    } finally {
-      if (syncTms) setSyncing(false);
+      if (seq === refreshSeqRef.current) setError(e.message || 'Unable to load dashboard data from backend.');
     }
-  }, [api, ovPreset, ovStart, ovEnd]);
+  }, [api, loadDashboardData, pollSyncJob]);
 
   const openConversation = useCallback(async (id: string, switchTab = false) => {
     setSelected(id);
@@ -256,6 +295,7 @@ export default function Home() {
     }, 12000);
     return () => {
       clearInterval(timer);
+      if (syncPollRef.current) { clearInterval(syncPollRef.current); syncPollRef.current = null; }
       abortRef.current?.abort();
     };
   }, [refresh, authReady, authRequired, token]);
@@ -588,6 +628,13 @@ export default function Home() {
             <div className="banner banner-error" role="alert">
               <span>{error}</span>
               <button className="banner-close" aria-label="Dismiss error" onClick={() => setError('')}>×</button>
+            </div>
+          )}
+          {syncJob?.status === 'running' && (
+            <div className="banner banner-info" role="status">
+              <span>
+                Background sync running — page {syncJob.current_page ?? 1} ({syncJob.pages_fetched ?? 0} fetched, {syncJob.records_processed ?? 0} processed, {syncJob.records_saved ?? 0} new saved)
+              </span>
             </div>
           )}
           {notice && (

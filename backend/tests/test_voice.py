@@ -9,6 +9,8 @@ from app.integrations.voice import MockVoiceProvider
 
 def setup_voice_db(monkeypatch, tmp_path):
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "voice.db")
+    monkeypatch.setattr(main, "VOICE_PROVIDER", "mock")
+    monkeypatch.setattr(main, "is_within_calling_window", lambda: True)
     store.init_db()
     store.create_conversation("voice-conv", "AWB123", "en", "unreachable")
 

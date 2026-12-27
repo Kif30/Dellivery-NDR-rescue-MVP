@@ -85,6 +85,16 @@ def init_db():
           source TEXT NOT NULL, dnd_status TEXT NOT NULL DEFAULT 'unknown',
           recorded_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS sync_jobs (
+          id TEXT PRIMARY KEY, status TEXT NOT NULL,
+          pages_fetched INTEGER NOT NULL DEFAULT 0,
+          records_processed INTEGER NOT NULL DEFAULT 0,
+          records_saved INTEGER NOT NULL DEFAULT 0,
+          current_page INTEGER NOT NULL DEFAULT 1,
+          errors_json TEXT NOT NULL DEFAULT '[]',
+          new_awbs_json TEXT NOT NULL DEFAULT '[]',
+          started_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT
+        );
         """)
         # Safe in-place migrations for databases created by the original MVP.
         columns = {row[1] for row in db.execute("PRAGMA table_info(conversations)")}
@@ -487,6 +497,88 @@ def get_voice_consent(conversation_id):
     with connect() as db:
         row = db.execute("SELECT * FROM voice_consent WHERE conversation_id=?", (conversation_id,)).fetchone()
         return dict(row) if row else None
+
+
+def create_sync_job(job_id):
+    now = now_iso()
+    with _lock, connect() as db:
+        db.execute(
+            """INSERT INTO sync_jobs(id,status,pages_fetched,records_processed,records_saved,current_page,
+               errors_json,new_awbs_json,started_at,updated_at,finished_at)
+               VALUES(?,'running',0,0,0,1,'[]','[]',?,?,NULL)""",
+            (job_id, now, now),
+        )
+
+
+def update_sync_job(job_id, **fields):
+    allowed = {
+        "status", "pages_fetched", "records_processed", "records_saved",
+        "current_page", "errors_json", "new_awbs_json", "finished_at",
+    }
+    values = {k: v for k, v in fields.items() if k in allowed}
+    if not values:
+        return
+    values["updated_at"] = now_iso()
+    assignments = ",".join(f"{k}=?" for k in values)
+    with _lock, connect() as db:
+        db.execute(f"UPDATE sync_jobs SET {assignments} WHERE id=?", (*values.values(), job_id))
+
+
+def _format_sync_job(row):
+    if not row:
+        return None
+    d = dict(row)
+    return {
+        "job_id": d["id"],
+        "status": d["status"],
+        "pages_fetched": d["pages_fetched"],
+        "records_processed": d["records_processed"],
+        "records_saved": d["records_saved"],
+        "current_page": d["current_page"],
+        "errors": json.loads(d["errors_json"] or "[]"),
+        "new_awbs": json.loads(d["new_awbs_json"] or "[]"),
+        "started_at": d["started_at"],
+        "updated_at": d["updated_at"],
+        "finished_at": d["finished_at"],
+    }
+
+
+def get_sync_job(job_id):
+    with connect() as db:
+        row = db.execute("SELECT * FROM sync_jobs WHERE id=?", (job_id,)).fetchone()
+        return _format_sync_job(row)
+
+
+def get_active_sync_job():
+    with connect() as db:
+        row = db.execute(
+            "SELECT * FROM sync_jobs WHERE status='running' ORDER BY started_at DESC LIMIT 1"
+        ).fetchone()
+        return _format_sync_job(row)
+
+
+def get_latest_sync_job():
+    with connect() as db:
+        row = db.execute("SELECT * FROM sync_jobs ORDER BY started_at DESC LIMIT 1").fetchone()
+        return _format_sync_job(row)
+
+
+def recover_stale_sync_jobs():
+    """Mark any orphaned running sync jobs left by a process restart as failed."""
+    now = now_iso()
+    with _lock, connect() as db:
+        rows = db.execute("SELECT id, errors_json FROM sync_jobs WHERE status='running'").fetchall()
+        for row in rows:
+            try:
+                errs = json.loads(row[1] or "[]")
+            except (TypeError, ValueError):
+                errs = []
+            errs.append({"page": None, "error": "Service restarted during sync; partial progress was saved."})
+            db.execute(
+                "UPDATE sync_jobs SET status='failed', errors_json=?, updated_at=?, finished_at=? WHERE id=?",
+                (json.dumps(errs), now, now, row[0]),
+            )
+        return len(rows)
 
 
 def purge_expired_conversations(retention_days):
