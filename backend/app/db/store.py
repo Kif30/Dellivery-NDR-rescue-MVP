@@ -4,8 +4,9 @@ import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
+from app.config import DATABASE_PATH
 
-DB_PATH = Path("dellivery.db")
+DB_PATH = Path(DATABASE_PATH)
 _lock = threading.Lock()
 
 
