@@ -8,7 +8,8 @@ import uuid
 import hashlib
 import hmac
 import statistics
-from collections import Counter
+import time
+from collections import Counter, deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,7 +18,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
-from app.config import (EVAL_ENABLED, FRONTEND_ORIGINS, FRONTEND_ORIGIN_REGEX, API_ACCESS_TOKEN, APP_ENV, TMS_API_KEY, GROQ_API_KEY,
+from app.config import (EVAL_ENABLED, FRONTEND_ORIGINS, FRONTEND_ORIGIN_REGEX, API_ACCESS_TOKEN,
+                        EVALUATOR_ACCESS_TOKEN, EVALUATOR_SESSION_SECRET, EVALUATOR_SESSION_TTL_SECONDS,
+                        EVALUATOR_RATE_LIMIT_PER_MINUTE,
+                        APP_ENV, TMS_API_KEY, GROQ_API_KEY,
                         TMS_WEBHOOK_SECRET, DATA_RETENTION_DAYS, MESSAGING_PROVIDER, VOICE_PROVIDER,
                         VOICE_MAX_ATTEMPTS_PER_CONVERSATION, VOICE_REQUIRE_CONSENT, VOICE_DND_CHECK_ENABLED,
                         VOICE_CALL_WINDOW_START_HOUR, VOICE_CALL_WINDOW_END_HOUR,
@@ -57,29 +61,139 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="Dellivery NDR Rescue", version="0.1.0", lifespan=lifespan)
 
 
+_eval_rate_buckets: dict[str, deque] = {}
+
+
+def _evaluator_signing_key() -> bytes:
+    # Separate signing secret preferred; falls back to a domain-separated hash of EVALUATOR_ACCESS_TOKEN.
+    if EVALUATOR_SESSION_SECRET:
+        return EVALUATOR_SESSION_SECRET.encode("utf-8")
+    if EVALUATOR_ACCESS_TOKEN:
+        return hashlib.sha256(f"eval-session:{EVALUATOR_ACCESS_TOKEN}".encode("utf-8")).digest()
+    return b""
+
+
+def _issue_evaluator_session() -> dict:
+    key = _evaluator_signing_key()
+    if not key:
+        raise RuntimeError("EVALUATOR_ACCESS_TOKEN is not configured")
+    now = int(time.time())
+    ttl = max(60, min(86400, int(EVALUATOR_SESSION_TTL_SECONDS)))
+    exp = now + ttl
+    payload_b = json.dumps({"role": "evaluator", "exp": exp, "jti": str(uuid.uuid4())}, separators=(",", ":")).encode("utf-8")
+    import base64
+    payload_s = base64.urlsafe_b64encode(payload_b).decode("ascii").rstrip("=")
+    sig = hmac.new(key, payload_s.encode("ascii"), hashlib.sha256).hexdigest()
+    return {"token": f"eval.{payload_s}.{sig}", "expires_at": exp, "role": "evaluator", "read_only": True}
+
+
+def _verify_evaluator_session(tok: str) -> dict | None:
+    if not tok or not tok.startswith("eval."):
+        return None
+    key = _evaluator_signing_key()
+    if not key:
+        return None
+    parts = tok.split(".")
+    if len(parts) != 3:
+        return None
+    _, payload_s, supplied_sig = parts
+    expected_sig = hmac.new(key, payload_s.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(supplied_sig, expected_sig):
+        return None
+    try:
+        import base64
+        padded = payload_s + "=" * (-len(payload_s) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        if claims.get("role") != "evaluator":
+            return None
+        if int(claims.get("exp", 0)) <= int(time.time()):
+            return None
+        return claims
+    except Exception:
+        return None
+
+
+def _check_evaluator_rate_limit(bucket_key: str) -> bool:
+    now = time.monotonic()
+    window = 60.0
+    limit = max(1, int(EVALUATOR_RATE_LIMIT_PER_MINUTE))
+    q = _eval_rate_buckets.setdefault(bucket_key, deque())
+    while q and now - q[0] > window:
+        q.popleft()
+    if len(q) >= limit:
+        return False
+    q.append(now)
+    return True
+
+
+def _is_evaluator_allowed(method: str, path: str) -> bool:
+    """Restrict evaluator sessions strictly to read-only operational endpoints."""
+    if path == "/api/audit-logs":
+        return False
+    return method == "GET"
+
+
 @app.middleware("http")
 async def protect_operations(request: Request, call_next):
     path = request.url.path
     is_webhook = path.startswith("/api/webhooks/")
-    if request.method != "OPTIONS" and path.startswith("/api/") and not is_webhook:
-        if APP_ENV not in ("development", "dev", "local", "test") and not API_ACCESS_TOKEN:
+    is_eval_auth = path == "/api/auth/evaluator-session"
+    if request.method != "OPTIONS" and path.startswith("/api/") and not is_webhook and not is_eval_auth:
+        if APP_ENV not in ("development", "dev", "local", "test") and not API_ACCESS_TOKEN and not EVALUATOR_ACCESS_TOKEN:
             return JSONResponse({"detail": "API_ACCESS_TOKEN must be configured outside development"}, status_code=503)
+        supplied = request.headers.get("Authorization", "")
+        has_bearer = supplied.startswith("Bearer ")
+        raw_token = supplied[7:].strip() if has_bearer else ""
+
+        # 1. Administrator access (full read/write) — preserved unchanged.
+        if API_ACCESS_TOKEN and has_bearer and hmac.compare_digest(raw_token, API_ACCESS_TOKEN):
+            request.state.role = "admin"
+            response_obj = await call_next(request)
+            if response_obj.status_code >= 400:
+                API_STATS["errors"] += 1
+            return response_obj
+
+        # 2. Restricted evaluator session (read-only + expiring + rate-limited).
+        if has_bearer and raw_token.startswith("eval."):
+            claims = _verify_evaluator_session(raw_token)
+            if not claims:
+                return JSONResponse({"detail": "Evaluator session expired or invalid"}, status_code=401)
+            if not _check_evaluator_rate_limit(str(claims.get("jti") or "eval")):
+                return JSONResponse({"detail": "Evaluator rate limit exceeded"}, status_code=429)
+            if not _is_evaluator_allowed(request.method, path):
+                return JSONResponse({"detail": "Evaluator access is read-only"}, status_code=403)
+            request.state.role = "evaluator"
+            response_obj = await call_next(request)
+            if response_obj.status_code >= 400:
+                API_STATS["errors"] += 1
+            return response_obj
+
+        # 3. Direct auth required when API_ACCESS_TOKEN is configured.
         if API_ACCESS_TOKEN:
-            supplied = request.headers.get("Authorization", "")
-            expected = f"Bearer {API_ACCESS_TOKEN}"
-            has_header = bool(supplied)
-            has_bearer = supplied.startswith("Bearer ")
-            has_non_empty = len(supplied[7:].strip()) > 0 if has_bearer else False
-            if not hmac.compare_digest(supplied, expected):
-                log.warning(
-                    "auth_rejected path=%s method=%s has_auth_header=%s has_bearer_prefix=%s has_non_empty_token=%s",
-                    path, request.method, has_header, has_bearer, has_non_empty,
-                )
-                return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+            log.warning(
+                "auth_rejected path=%s method=%s has_auth_header=%s has_bearer_prefix=%s has_non_empty_token=%s",
+                path, request.method, bool(supplied), has_bearer, bool(raw_token),
+            )
+            return JSONResponse({"detail": "Unauthorized"}, status_code=401)
     response_obj = await call_next(request)
     if response_obj.status_code >= 400:
         API_STATS["errors"] += 1
     return response_obj
+
+
+@app.post("/api/auth/evaluator-session")
+def create_evaluator_session(request: Request):
+    """Server-to-server exchange: validates EVALUATOR_ACCESS_TOKEN and issues a short-lived read-only session."""
+    if not EVALUATOR_ACCESS_TOKEN:
+        raise HTTPException(404, "Evaluator access is not configured")
+    client_ip = request.client.host if request.client else "unknown"
+    if not _check_evaluator_rate_limit(f"auth:{client_ip}"):
+        raise HTTPException(429, "Too many session requests")
+    supplied = (request.headers.get("X-Evaluator-Key") or "").strip()
+    if not supplied or not hmac.compare_digest(supplied, EVALUATOR_ACCESS_TOKEN):
+        raise HTTPException(401, "Invalid evaluator credential")
+    session = _issue_evaluator_session()
+    return session
 
 
 # Add CORSMiddleware LAST so it wraps OUTERMOST around protect_operations and handles OPTIONS first.

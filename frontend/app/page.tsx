@@ -2,7 +2,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { buildAuthHeaders, persistStoredToken, readStoredToken } from './auth';
 
-const API = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000').replace(/\/+$/, '');
+// Route browser calls through the same-origin Next.js server-side proxy so evaluator access
+// works automatically without ever exposing any backend token to client-side JavaScript.
+const API = '/api/backend';
 const PAGE_SIZE = 20;
 
 type SectionId =
@@ -151,7 +153,7 @@ export default function Home() {
       hasNonEmptyToken,
       hasAuthHeader,
     });
-    const response = await fetch(`${API}${path}`, { ...init, headers });
+    const response = await fetch(`${API}${path.replace(/^\/api(?=\/|$)/, '')}`, { ...init, headers });
     if (!response.ok) {
       let msg = `Request failed (${response.status})`;
       try {
@@ -599,11 +601,14 @@ export default function Home() {
               style={{ display: 'flex', alignItems: 'center', gap: 6 }}
               onSubmit={e => { e.preventDefault(); saveToken(tokenDraft); }}
             >
+              <span className={token ? 'badge badge-success' : 'badge badge-info'}>
+                {token ? 'Admin' : 'Evaluator'}
+              </span>
               <input
                 className="token-input"
                 type="password"
-                aria-label="Dashboard access token"
-                placeholder="Access token"
+                aria-label="Admin access token"
+                placeholder="Admin token (optional)"
                 value={tokenDraft}
                 onChange={e => setTokenDraft(e.target.value)}
               />
