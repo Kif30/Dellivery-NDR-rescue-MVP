@@ -2,6 +2,8 @@
 
 **An AI-powered Non-Delivery Report (NDR) resolution system designed to reduce Return to Origin (RTO) shipments through intelligent, multilingual customer conversations.**
 
+> **Architecture & Technical Reference:** See [ARCHITECTURE.md](ARCHITECTURE.md) for system diagrams, sequence flows, database schema, background NDR sync workflow, API endpoints, security model, and deployment details.
+
 ## Overview
 
 Failed delivery attempts create additional operational costs, increase delivery delays, and contribute to Return to Origin (RTO) shipments.
@@ -207,7 +209,7 @@ From the backend directory:
 python -m pytest -q
 ```
 
-The current backend test suite has **106 passing tests**.
+The current backend test suite has **112 passing tests**.
 
 Build the frontend for production:
 
