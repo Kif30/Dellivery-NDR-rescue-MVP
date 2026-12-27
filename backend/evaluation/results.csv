@@ -1,0 +1,13 @@
+section,name,support,accuracy,precision,recall,f1
+overall,all,23,0.9130,0.9048,0.9000,0.8997
+intent,abuse,1,,1.0000,1.0000,1.0000
+intent,address,3,,1.0000,1.0000,1.0000
+intent,prepaid,3,,1.0000,1.0000,1.0000
+intent,reattempt,5,,0.8333,1.0000,0.9091
+intent,refuse,5,,1.0000,0.8000,0.8889
+intent,stop,4,,1.0000,1.0000,1.0000
+intent,unknown,2,,0.5000,0.5000,0.5000
+language,en,12,0.9167,0.9524,0.9286,0.9238
+language,hi,4,0.7500,0.6000,0.6000,0.6000
+language,hinglish,3,1.0000,1.0000,1.0000,1.0000
+language,ta,4,1.0000,1.0000,1.0000,1.0000

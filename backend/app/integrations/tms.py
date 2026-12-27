@@ -13,11 +13,12 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 
-from app.config import TMS_BASE_URL
+from app.config import TMS_BASE_URL, TMS_API_KEY
 from app.db import store
 
 
 logger = logging.getLogger(__name__)
+REQUEST_STATS = {"requests": 0, "rate_limits": 0, "retries": 0, "failures": 0}
 
 
 class TMSClient:
@@ -29,8 +30,8 @@ class TMSClient:
     _idempotency_locks = {}
     _idempotency_locks_guard = threading.Lock()
 
-    def __init__(self, api_key: str, base_url: str = TMS_BASE_URL):
-        self.api_key = api_key
+    def __init__(self, api_key: str | None = None, base_url: str = TMS_BASE_URL):
+        self.api_key = api_key or TMS_API_KEY
         self.base_url = base_url.rstrip("/")
 
     @classmethod
@@ -63,6 +64,9 @@ class TMSClient:
     ):
         """Send a request with rate limiting and retry handling."""
 
+        if not self.api_key:
+            raise RuntimeError("TMS_API_KEY is not configured on the backend")
+
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Accept": "application/json",
@@ -78,6 +82,7 @@ class TMSClient:
                 await self._pace()
 
                 try:
+                    REQUEST_STATS["requests"] += 1
                     response = await client.request(
                         method,
                         self.base_url + path,
@@ -88,6 +93,8 @@ class TMSClient:
 
                     # Handle TMS rate limiting.
                     if response.status_code == 429:
+                        REQUEST_STATS["rate_limits"] += 1
+                        REQUEST_STATS["retries"] += 1
                         retry_after = response.headers.get("Retry-After", "3")
 
                         try:
@@ -116,7 +123,9 @@ class TMSClient:
 
                     # Retry server errors with exponential backoff.
                     if response.status_code >= 500:
+                        REQUEST_STATS["retries"] += 1
                         if attempt == 4:
+                            REQUEST_STATS["failures"] += 1
                             response.raise_for_status()
 
                         delay = min(8.0, 0.5 * (2 ** attempt))
@@ -133,7 +142,9 @@ class TMSClient:
                     return response.json()
 
                 except (httpx.TimeoutException, httpx.NetworkError):
+                    REQUEST_STATS["retries"] += 1
                     if attempt == 4:
+                        REQUEST_STATS["failures"] += 1
                         raise
 
                     delay = min(8.0, 0.5 * (2 ** attempt))
@@ -176,15 +187,20 @@ class TMSClient:
                 items = data
 
             if isinstance(items, dict):
+                nested_next = items.get("next_page")
                 items = items.get("items", [])
+            else:
+                nested_next = None
 
             all_events.extend(items or [])
 
-            page = (
-                data.get("next_page")
-                if isinstance(data, dict)
-                else None
-            )
+            next_page = None
+            if isinstance(data, dict):
+                pagination = data.get("pagination") or data.get("meta") or {}
+                next_page = data.get("next_page") or nested_next or (pagination.get("next_page") if isinstance(pagination, dict) else None)
+                if not next_page and (data.get("has_more") is True or (isinstance(pagination, dict) and pagination.get("has_more") is True)):
+                    next_page = page + 1
+            page = next_page if next_page and next_page != page else None
 
         return all_events
 
@@ -195,6 +211,11 @@ class TMSClient:
             "GET",
             f"/v1/shipments/{awb}",
         )
+
+    async def register_webhook(self, url, events=None):
+        """Register a webhook endpoint with the TMS API if supported by the environment."""
+        payload = {"url": url, "events": events or ["ndr.created", "shipment.updated"]}
+        return await self.request("POST", "/v1/webhooks", json_body=payload)
 
     async def write(self, awb, action, payload, idempotency_key):
         """
@@ -307,12 +328,8 @@ class TMSClient:
 
                 return result
 
-            except Exception:
+            except Exception as exc:
                 # Keep the record pending.
                 # A later retry must use exactly the same key and payload.
-                logger.exception(
-                    "TMS write failed for AWB %s, action %s",
-                    awb,
-                    action,
-                )
+                logger.error("TMS write failed for action %s (error type %s)", action, type(exc).__name__)
                 raise

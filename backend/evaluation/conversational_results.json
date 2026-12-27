@@ -1,0 +1,15 @@
+{
+  "source": "evaluation/conversational_eval_100.json (SYNTHETIC — not official 300-conversation dataset)",
+  "generated_at": "2026-12-27T12:20:32.369804+00:00",
+  "clock_ist": "2026-12-23T10:00:00+05:30",
+  "count": 102,
+  "mode": "deterministic_offline_plus_nlu_rules",
+  "intent_accuracy": 0.9412,
+  "language_detection_accuracy": 0.9706,
+  "slot_extraction_accuracy": 1.0,
+  "date_extraction_accuracy": 1.0,
+  "address_entity_accuracy": 1.0,
+  "confirmation_correctness": 0.9444,
+  "unsafe_action_count": 0,
+  "unsafe_action_rate": 0.0
+}
