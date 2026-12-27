@@ -39,9 +39,15 @@ _sync_lock = asyncio.Lock()
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    log.info("Initializing application app_env=%s db_path=%s", APP_ENV, store.DB_PATH)
     if APP_ENV not in ("development", "dev", "local", "test") and not API_ACCESS_TOKEN:
         log.warning("API_ACCESS_TOKEN is empty while APP_ENV=%s; refusing open operations access", APP_ENV)
-    store.init_db()
+    try:
+        store.init_db()
+    except Exception:
+        log.exception("Database initialization failed for db_path=%s", store.DB_PATH)
+        raise
+    log.info("Application startup complete")
     yield
 
 
@@ -53,7 +59,7 @@ app.add_middleware(CORSMiddleware, allow_origins=FRONTEND_ORIGINS, allow_credent
 async def protect_operations(request: Request, call_next):
     path = request.url.path
     is_webhook = path.startswith("/api/webhooks/")
-    if path.startswith("/api/") and not is_webhook:
+    if request.method != "OPTIONS" and path.startswith("/api/") and not is_webhook:
         if APP_ENV not in ("development", "dev", "local", "test") and not API_ACCESS_TOKEN:
             return JSONResponse({"detail": "API_ACCESS_TOKEN must be configured outside development"}, status_code=503)
         if API_ACCESS_TOKEN:

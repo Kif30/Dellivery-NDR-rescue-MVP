@@ -1,11 +1,25 @@
 """Small SQLite persistence layer for the time-boxed pilot MVP."""
 import json
+import os
 import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-DB_PATH = Path("dellivery.db")
+
+def _resolve_db_path() -> Path:
+    explicit = os.getenv("DB_PATH", "").strip()
+    if explicit:
+        return Path(explicit)
+    db_url = os.getenv("DATABASE_URL", "").strip()
+    if db_url.startswith("sqlite:///"):
+        raw = db_url[len("sqlite:///"):]
+        if raw and raw != ":memory:":
+            return Path(raw)
+    return Path("dellivery.db")
+
+
+DB_PATH = _resolve_db_path()
 _lock = threading.Lock()
 
 
@@ -14,6 +28,8 @@ def now_iso():
 
 
 def connect():
+    if str(DB_PATH) != ":memory:" and DB_PATH.parent != Path("."):
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
