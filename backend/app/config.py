@@ -45,7 +45,7 @@ EXOTEL_API_TOKEN = os.getenv("EXOTEL_API_TOKEN", "")
 EXOTEL_SID = os.getenv("EXOTEL_SID", "")
 EXOTEL_CALLER_ID = os.getenv("EXOTEL_CALLER_ID", "")
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./dellivery.db")
+DATABASE_PATH = os.getenv("DATABASE_PATH", "dellivery.db")
 EVAL_ENABLED = os.getenv("EVAL_ENABLED", "false").lower() == "true"
 
 # LLM configuration

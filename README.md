@@ -183,6 +183,27 @@ Backend API documentation:
 
 http://localhost:8000/docs
 
+### Deploy the backend to Railway
+
+Create a Railway service from this repository with the root directory set to
+`/backend`. Attach a Volume to the service and set its mount path to `/data`.
+Configure the service to start with:
+
+```bash
+uvicorn app.main:app --host 0.0.0.0 --port $PORT
+```
+
+Set `DATABASE_PATH=/data/dellivery.db` in the Railway service variables. The
+backend will create and use its SQLite database at that path; the mounted
+Volume preserves it across deployments. Keep the service to one replica when
+using SQLite. If the app already has data in its old `dellivery.db` file, copy
+that file to the Volume before switching `DATABASE_PATH`.
+
+Set the remaining production environment variables from `backend/.env.example`
+in Railway as needed. At minimum, configure `APP_ENV=production`,
+`API_ACCESS_TOKEN`, `FRONTEND_ORIGINS` with the exact frontend origin,
+`GROQ_API_KEY`, and `TMS_API_KEY`.
+
 ### 3. Set up the frontend
 
 Open another terminal:
