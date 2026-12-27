@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 const API = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000').replace(/\/+$/, '');
+const TOKEN_STORAGE_KEY = 'dellivery_dashboard_token';
 const PAGE_SIZE = 20;
 
 type SectionId =
@@ -77,6 +78,9 @@ export default function Home() {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileNav, setMobileNav] = useState(false);
   const [token, setToken] = useState('');
+  const [tokenDraft, setTokenDraft] = useState('');
+  const [authReady, setAuthReady] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
 
   // Core data
   const [rows, setRows] = useState<Conv[]>([]);
@@ -135,7 +139,8 @@ export default function Home() {
 
   const api = useCallback(async (path: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers);
-    if (token) headers.set('Authorization', `Bearer ${token}`);
+    const cleanToken = token.trim();
+    if (cleanToken) headers.set('Authorization', `Bearer ${cleanToken}`);
     const response = await fetch(`${API}${path}`, { ...init, headers });
     if (!response.ok) {
       let msg = `Request failed (${response.status})`;
@@ -146,11 +151,39 @@ export default function Home() {
         const text = await response.text();
         if (text) msg = text;
       }
-      if (response.status === 401) msg = 'Dashboard access token required or invalid.';
+      if (response.status === 401) {
+        setAuthRequired(true);
+        msg = 'Dashboard access token required or invalid. Enter your token and click Save.';
+      }
       throw new Error(msg);
     }
+    setAuthRequired(false);
     return response.json();
   }, [token]);
+
+  const saveToken = useCallback((value: string) => {
+    const clean = value.trim();
+    setToken(clean);
+    setTokenDraft(clean);
+    setAuthRequired(false);
+    setError('');
+    try {
+      if (clean) sessionStorage.setItem(TOKEN_STORAGE_KEY, clean);
+      else sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    } catch {}
+    setNotice(clean ? 'Access token saved for this browser tab session.' : 'Access token cleared.');
+  }, []);
+
+  useEffect(() => {
+    try {
+      const saved = (sessionStorage.getItem(TOKEN_STORAGE_KEY) || '').trim();
+      if (saved) {
+        setToken(saved);
+        setTokenDraft(saved);
+      }
+    } catch {}
+    setAuthReady(true);
+  }, []);
 
   const refresh = useCallback(async (syncTms = false) => {
     const seq = ++refreshSeqRef.current;
@@ -211,21 +244,28 @@ export default function Home() {
   }, [api, ovPreset, ovStart, ovEnd]);
 
   useEffect(() => {
+    if (!authReady) return;
+    if (authRequired && !token.trim()) return;
     void refresh(true);
-    const timer = setInterval(() => void refresh(false), 12000);
+    const timer = setInterval(() => {
+      if (!authRequired || token.trim()) void refresh(false);
+    }, 12000);
     return () => {
       clearInterval(timer);
       abortRef.current?.abort();
     };
-  }, [refresh]);
+  }, [refresh, authReady, authRequired, token]);
 
   useEffect(() => {
+    if (!authReady || (authRequired && !token.trim())) return;
     if (!selected || (section !== 'conversations' && section !== 'takeover')) return;
     const timer = setInterval(() => void openConversation(selected), 8000);
     return () => clearInterval(timer);
-  }, [selected, section, openConversation]);
+  }, [selected, section, openConversation, authReady, authRequired, token]);
 
   useEffect(() => {
+    if (!authReady) return;
+    if (authRequired && !token.trim()) return;
     async function loadSection() {
       try {
         if (section === 'analytics' || section === 'financial') {
@@ -253,7 +293,7 @@ export default function Home() {
       }
     }
     void loadSection();
-  }, [section, api, startDate, endDate, brandFilter]);
+  }, [section, api, startDate, endDate, brandFilter, authReady, authRequired, token]);
 
   // Derived data
   const handoffCount = useMemo(() => rows.filter(r => r.human_takeover === 1 || r.state === 'needs_human').length, [rows]);
@@ -511,14 +551,27 @@ export default function Home() {
           </div>
           <div className="topbar-right">
             {lastSynced && <span className="sync-meta">Synced {lastSynced}</span>}
-            <input
-              className="token-input"
-              type="password"
-              aria-label="Dashboard access token"
-              placeholder="Access token (optional)"
-              value={token}
-              onChange={e => setToken(e.target.value)}
-            />
+            <form
+              style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+              onSubmit={e => { e.preventDefault(); saveToken(tokenDraft); }}
+            >
+              <input
+                className="token-input"
+                type="password"
+                aria-label="Dashboard access token"
+                placeholder="Access token"
+                value={tokenDraft}
+                onChange={e => setTokenDraft(e.target.value)}
+              />
+              <button className="btn btn-secondary btn-sm" type="submit">
+                Save
+              </button>
+              {token && (
+                <button className="btn btn-secondary btn-sm" type="button" onClick={() => saveToken('')}>
+                  Clear
+                </button>
+              )}
+            </form>
             <button className="btn btn-primary btn-sm" disabled={syncing} onClick={() => void refresh(true)}>
               {syncing && <span className="spinner" />}
               {syncing ? 'Syncing…' : 'Refresh / Sync'}
@@ -1264,25 +1317,55 @@ export default function Home() {
 
           {/* SETTINGS */}
           {section === 'settings' && (
-            <div className="card">
-              <div className="card-header">
-                <div>
-                  <h2 className="card-title">Runtime Settings</h2>
-                  <div className="card-subtitle">Non-secret backend configuration and reminder controls</div>
+            <>
+              <div className="card">
+                <div className="card-header">
+                  <div>
+                    <h2 className="card-title">Dashboard Authentication</h2>
+                    <div className="card-subtitle">Stored in sessionStorage for this browser tab only. Never hardcoded or logged.</div>
+                  </div>
+                  <span className={token ? 'badge badge-success' : 'badge badge-warning'}>
+                    {token ? 'Token saved' : 'No token set'}
+                  </span>
                 </div>
-                <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void runReminders()}>Run Due Reminders Now</button>
+                <form
+                  className="composer-row"
+                  onSubmit={e => { e.preventDefault(); saveToken(tokenDraft); }}
+                >
+                  <input
+                    className="input"
+                    type="password"
+                    aria-label="API access token"
+                    placeholder="Enter backend API_ACCESS_TOKEN"
+                    value={tokenDraft}
+                    onChange={e => setTokenDraft(e.target.value)}
+                  />
+                  <button className="btn btn-primary btn-sm" type="submit">Save Token</button>
+                  {token && (
+                    <button className="btn btn-secondary btn-sm" type="button" onClick={() => saveToken('')}>Clear Token</button>
+                  )}
+                </form>
               </div>
-              {!settings ? <div className="empty-state">Loading settings…</div> : (
-                <div className="kv-grid">
-                  {Object.entries(settings).map(([k, v]: any) => (
-                    <div key={k} className="kv-card">
-                      <span className="kv-key">{statusLabel(k)}</span>
-                      <span className="kv-val mono">{typeof v === 'object' ? JSON.stringify(v) : String(v)}</span>
-                    </div>
-                  ))}
+              <div className="card">
+                <div className="card-header">
+                  <div>
+                    <h2 className="card-title">Runtime Settings</h2>
+                    <div className="card-subtitle">Non-secret backend configuration and reminder controls</div>
+                  </div>
+                  <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void runReminders()}>Run Due Reminders Now</button>
                 </div>
-              )}
-            </div>
+                {!settings ? <div className="empty-state">Loading settings…</div> : (
+                  <div className="kv-grid">
+                    {Object.entries(settings).map(([k, v]: any) => (
+                      <div key={k} className="kv-card">
+                        <span className="kv-key">{statusLabel(k)}</span>
+                        <span className="kv-val mono">{typeof v === 'object' ? JSON.stringify(v) : String(v)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
           )}
         </main>
 
