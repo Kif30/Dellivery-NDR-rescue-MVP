@@ -21,6 +21,7 @@ ALLOWED_INTENTS = (
     "refuse",
     "stop",
     "abuse",
+    "human_handoff",
     "question",
     "confirm",
     "reject",
@@ -151,6 +152,7 @@ Possible intents:
 - refuse: Customer does not want the order / wants it returned (RTO).
 - stop: Customer wants to stop automated messages.
 - abuse: Customer is abusive or threatening.
+- human_handoff: Customer wants to speak to a real human, support agent, or stop talking to the AI/bot.
 - question: Customer is asking a question about delivery status or options.
 - confirm: Customer explicitly confirms the proposed pending action (e.g. "yes", "haan theek hai", "that's correct", "ஆம்").
 - reject: Customer declines/negates a proposed action or says maybe/needs more time (NOT refusing the order unless explicitly stated).

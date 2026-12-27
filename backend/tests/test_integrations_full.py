@@ -137,5 +137,5 @@ def test_production_auth_guard_and_retention_purge(monkeypatch, tmp_path):
     assert store.get_conversation("c-old-closed") is None
     assert store.get_conversation("c-old-open") is not None
     logs = client.get("/api/audit-logs", headers={"Authorization": "Bearer prod-token"}).json()
-    assert logs[0]["actor"] == "admin-1"
+    assert logs[0]["actor"] == "unverified:admin-1"
     assert logs[0]["action"] == "retention_run"

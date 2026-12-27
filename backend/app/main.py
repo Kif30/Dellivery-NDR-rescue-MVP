@@ -12,15 +12,16 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
 from app.config import (EVAL_ENABLED, FRONTEND_ORIGINS, API_ACCESS_TOKEN, APP_ENV, TMS_API_KEY, GROQ_API_KEY,
                         TMS_WEBHOOK_SECRET, DATA_RETENTION_DAYS, MESSAGING_PROVIDER, VOICE_PROVIDER,
-                        VOICE_MAX_ATTEMPTS_PER_CONVERSATION, VOICE_REQUIRE_CONSENT,
+                        VOICE_MAX_ATTEMPTS_PER_CONVERSATION, VOICE_REQUIRE_CONSENT, VOICE_DND_CHECK_ENABLED,
                         VOICE_CALL_WINDOW_START_HOUR, VOICE_CALL_WINDOW_END_HOUR,
+                        VOICE_NO_RESPONSE_TIMEOUT_MINUTES, VOICE_STATUS_CALLBACK_URL,
                         WHATSAPP_WEBHOOK_VERIFY_TOKEN,
                         COST_PER_RTO, COD_FIRST_ATTEMPT_FAILURE_RATE, MESSAGE_COST, LLM_COST_PER_CONVERSATION,
                         OPERATIONAL_COST_PER_CONVERSATION, OPERATIONAL_COST_IS_ACTUAL)
@@ -100,6 +101,30 @@ class BrandRequest(BaseModel):
 
 class VoiceStartRequest(BaseModel):
     conversation_id: str = Field(min_length=1, max_length=100)
+    to_number: str | None = Field(default=None, max_length=25)
+    callback_url: str | None = Field(default=None, max_length=500)
+
+
+class VoiceConsentRequest(BaseModel):
+    conversation_id: str = Field(min_length=1, max_length=100)
+    consented: bool
+    source: str = Field(default="operator_recorded", min_length=1, max_length=80)
+    dnd_status: str = Field(default="unknown", pattern=r"^(clear|blocked|unknown)$")
+
+
+class VoiceFallbackRequest(BaseModel):
+    conversation_id: str | None = Field(default=None, max_length=100)
+    limit: int = Field(default=1, ge=1, le=50)
+    bulk: bool = False
+    phone_numbers: dict[str, str] = Field(default_factory=dict)
+    callback_url: str | None = Field(default=None, max_length=500)
+    timeout_minutes: int | None = Field(default=None, ge=1, le=10080)
+
+
+def _operator_actor(request: Request) -> str:
+    """Return unverified client-supplied operator label. Not cryptographic user identity/RBAC."""
+    raw = (request.headers.get("X-Operator-Id") or "").strip()
+    return f"unverified:{raw[:60]}" if raw else "unverified_operator"
 
 
 class VoiceTranscriptRequest(BaseModel):
@@ -372,7 +397,7 @@ async def chat_message(conversation_id: str, body: MessageRequest):
 
 
 @app.post("/api/conversations/{conversation_id}/operator-reply")
-def operator_reply(conversation_id: str, body: MessageRequest):
+def operator_reply(conversation_id: str, body: MessageRequest, request: Request):
     """Send a reply as a human operator. Only permitted while human takeover is active."""
     conv = store.get_conversation(conversation_id)
     if not conv:
@@ -381,6 +406,7 @@ def operator_reply(conversation_id: str, body: MessageRequest):
         raise HTTPException(409, "Take over this conversation before sending an operator reply")
     store.add_message(conversation_id, "operator", body.text)
     store.add_timeline(conv["awb"], "human_reply_sent", {"conversation_id": conversation_id})
+    store.add_audit_log(_operator_actor(request), "operator_reply_sent", conversation_id, {"awb": conv["awb"], "length": len(body.text)})
     return {"messages": [{"sender": "operator", "text": body.text}]}
 
 
@@ -394,12 +420,19 @@ async def simulate_customer_message(conversation_id: str, body: MessageRequest):
         raise HTTPException(409, "Human operator controls this conversation; resume AI before simulating customer replies")
     return {"messages": await process_message(conversation_id, body.text)}
 
+def _actor_from_header(x_operator_id: str | None) -> str:
+    """Return unverified client-supplied operator label. Not cryptographic user identity/RBAC."""
+    raw = (x_operator_id or "").strip() if isinstance(x_operator_id, str) else ""
+    return f"unverified:{raw[:60]}" if raw else "unverified_operator"
+
+
 @app.post("/api/conversations/{conversation_id}/takeover")
-def takeover(conversation_id: str, body: TakeoverRequest):
+def takeover(conversation_id: str, body: TakeoverRequest, x_operator_id: str | None = Header(default=None, alias="X-Operator-Id")):
     conv = store.get_conversation(conversation_id)
     if not conv: raise HTTPException(404, "Conversation not found")
     store.update_conversation(conversation_id, human_takeover=int(body.enabled))
     store.add_timeline(conv["awb"], "human_takeover_changed", {"enabled": body.enabled})
+    store.add_audit_log(_actor_from_header(x_operator_id), "takeover_changed", conversation_id, {"awb": conv["awb"], "enabled": body.enabled})
     return {"ok": True, "human_takeover": body.enabled}
 
 @app.get("/api/conversations")
@@ -808,14 +841,14 @@ def audit_logs(limit: int = 50):
 @app.post("/api/admin/retention/run")
 def run_retention(request: Request):
     deleted = store.purge_expired_conversations(DATA_RETENTION_DAYS)
-    actor = request.headers.get("X-Operator-Id") or "operator"
-    store.add_audit_log(actor, "retention_run", details={"retention_days": DATA_RETENTION_DAYS, "deleted": deleted})
+    store.add_audit_log(_operator_actor(request), "retention_run", details={"retention_days": DATA_RETENTION_DAYS, "deleted": deleted})
     return {"retention_days": DATA_RETENTION_DAYS, "deleted_conversations": deleted}
 
 
 def _verify_tms_signature(raw_body: bytes, signature: str) -> bool:
     if not TMS_WEBHOOK_SECRET:
-        return True
+        # Fail closed outside local development/test environments.
+        return APP_ENV in ("development", "dev", "local", "test")
     if not signature:
         return False
     supplied = signature.strip()
@@ -876,9 +909,50 @@ def messaging_webhook_verify(request: Request):
     raise HTTPException(403, "Webhook verification failed")
 
 
+def _parse_whatsapp_inbound(payload: dict) -> list[dict]:
+    """Parse Meta WhatsApp Cloud nested entry[].changes[].value.messages[] or flat mock payloads."""
+    items = []
+    entries = payload.get("entry")
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            for change in entry.get("changes") or []:
+                value = change.get("value") if isinstance(change, dict) else None
+                if not isinstance(value, dict):
+                    continue
+                for msg in value.get("messages") or []:
+                    if not isinstance(msg, dict):
+                        continue
+                    text_obj = msg.get("text") if isinstance(msg.get("text"), dict) else {}
+                    text = str(text_obj.get("body") or "").strip()
+                    sender = str(msg.get("from") or "").strip()
+                    msg_id = str(msg.get("id") or "").strip()
+                    if text:
+                        items.append({
+                            "message_id": msg_id,
+                            "from": sender,
+                            "text": text,
+                            "conversation_id": str(payload.get("conversation_id") or "").strip(),
+                        })
+        return items
+
+    # Flat internal / mock format fallback
+    conv_id = str(payload.get("conversation_id") or "").strip()
+    text = str(payload.get("text") or "").strip()
+    if conv_id or text:
+        items.append({
+            "message_id": str(payload.get("message_id") or payload.get("id") or "").strip(),
+            "from": str(payload.get("from") or payload.get("recipient") or "").strip(),
+            "text": text,
+            "conversation_id": conv_id,
+        })
+    return items
+
+
 @app.post("/api/webhooks/messaging")
 async def messaging_webhook(request: Request):
-    """Process inbound customer messages and deliver AI replies via configured provider."""
+    """Process inbound customer messages (Meta nested or flat mock format) and deliver AI replies."""
     raw_body = await request.body()
     provider = get_messaging_provider()
     sig = request.headers.get("X-Hub-Signature-256") or request.headers.get("X-Messaging-Signature") or ""
@@ -891,49 +965,75 @@ async def messaging_webhook(request: Request):
     if not isinstance(payload, dict):
         raise HTTPException(400, "Webhook payload must be a JSON object")
 
-    conv_id = str(payload.get("conversation_id") or "").strip()
-    text = str(payload.get("text") or "").strip()
-    recipient = str(payload.get("from") or payload.get("recipient") or "").strip()
-    if not conv_id or not text:
-        raise HTTPException(422, "conversation_id and text are required")
+    inbound_items = _parse_whatsapp_inbound(payload)
+    if not inbound_items:
+        raise HTTPException(422, "No valid inbound text messages found")
 
     payload_hash = hashlib.sha256(raw_body).hexdigest()
-    msg_id = str(payload.get("message_id") or payload.get("id") or f"msg:{conv_id}:{payload_hash[:16]}")
-    if not store.record_webhook_event(msg_id, "messaging", "inbound_message", "received", payload_hash):
-        return {"ok": True, "duplicate": True, "message_id": msg_id}
+    processed_results = []
+    for idx, item in enumerate(inbound_items):
+        conv_id = item["conversation_id"]
+        text = item["text"]
+        recipient = item["from"]
+        if not text:
+            continue
+        msg_id = item["message_id"] or f"msg:{conv_id or recipient}:{idx}:{payload_hash[:16]}"
+        if not store.record_webhook_event(msg_id, "messaging", "inbound_message", "received", payload_hash):
+            processed_results.append({"ok": True, "duplicate": True, "message_id": msg_id})
+            continue
+        if not conv_id:
+            # No conversation mapping available for nested Meta webhook without conversation_id.
+            processed_results.append({"ok": True, "duplicate": False, "message_id": msg_id, "skipped": "unmapped_conversation"})
+            continue
+        conv = store.get_conversation(conv_id)
+        if not conv:
+            raise HTTPException(404, "Conversation not found")
+        if conv["opted_out"]:
+            processed_results.append({"ok": True, "skipped": "opted_out", "delivered": 0, "message_id": msg_id})
+            continue
+        replies = await process_message(conv_id, text)
+        delivered = 0
+        if recipient and not conv["human_takeover"]:
+            for reply in replies:
+                try:
+                    provider.send_message(recipient, reply["text"], conv.get("language", "en"), idempotency_key=f"{msg_id}:{delivered}")
+                    delivered += 1
+                except Exception as exc:
+                    log.warning("Outbound messaging failed provider=%s error_type=%s", provider.name, type(exc).__name__)
+        processed_results.append({"ok": True, "duplicate": False, "reply_count": len(replies), "delivered": delivered, "provider": provider.name, "message_id": msg_id})
 
-    conv = store.get_conversation(conv_id)
-    if not conv:
-        raise HTTPException(404, "Conversation not found")
-    if conv["opted_out"]:
-        return {"ok": True, "skipped": "opted_out", "delivered": 0}
-
-    replies = await process_message(conv_id, text)
-    delivered = 0
-    if recipient and not conv["human_takeover"]:
-        for reply in replies:
-            try:
-                provider.send_message(recipient, reply["text"], conv.get("language", "en"), idempotency_key=f"{msg_id}:{delivered}")
-                delivered += 1
-            except Exception as exc:
-                log.warning("Outbound messaging failed provider=%s error_type=%s", provider.name, type(exc).__name__)
-    return {"ok": True, "duplicate": False, "reply_count": len(replies), "delivered": delivered, "provider": provider.name}
+    if len(processed_results) == 1:
+        return processed_results[0]
+    return {"ok": True, "results": processed_results}
 
 
 @app.post("/api/webhooks/voice/status")
 async def voice_status_webhook(request: Request):
-    """Receive signed call status callbacks (completed, failed, busy, unanswered, no_answer)."""
+    """Receive signed call status callbacks with persistent idempotent deduplication."""
     raw_body = await request.body()
     provider = get_voice_provider()
-    sig = request.headers.get("X-Voice-Signature") or request.headers.get("X-Twilio-Signature") or ""
-    if not provider.verify_webhook_signature(raw_body, sig):
-        raise HTTPException(401, "Invalid voice webhook signature")
-    try:
-        payload = json.loads(raw_body.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        raise HTTPException(400, "Invalid JSON payload")
-    session_id = str(payload.get("session_id") or "").strip()
-    status = str(payload.get("status") or "").strip().lower()
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "application/json" in content_type or raw_body.lstrip().startswith(b"{"):
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise HTTPException(400, "Invalid JSON payload")
+    else:
+        form = await request.form()
+        payload = {k: str(v) for k, v in form.items()}
+
+    if provider.name == "twilio":
+        from app.integrations.voice import TwilioVoiceProvider
+        sig = request.headers.get("X-Twilio-Signature") or ""
+        if not TwilioVoiceProvider.verify_twilio_signature(str(request.url), payload, sig):
+            raise HTTPException(401, "Invalid Twilio webhook signature")
+    else:
+        sig = request.headers.get("X-Voice-Signature") or ""
+        if not provider.verify_webhook_signature(raw_body, sig):
+            raise HTTPException(401, "Invalid voice webhook signature")
+
+    session_id = str(payload.get("session_id") or payload.get("CustomField") or "").strip()
+    status = str(payload.get("status") or payload.get("CallStatus") or "").strip().lower()
     if not session_id or status not in TERMINAL_CALL_STATES + ("initiated", "ringing", "in_progress"):
         raise HTTPException(422, "Valid session_id and status are required")
 
@@ -942,13 +1042,18 @@ async def voice_status_webhook(request: Request):
     if not session:
         raise HTTPException(404, "Voice session not found")
 
-    duration = int(payload.get("duration_seconds") or 0)
+    duration = int(payload.get("duration_seconds") or payload.get("CallDuration") or 0)
+    payload_hash = hashlib.sha256(raw_body).hexdigest()
+    event_id = str(payload.get("event_id") or payload.get("id") or f"voice:{session_id}:{status}:{duration}")
+    if not store.record_webhook_event(event_id, "voice", f"call_{status}", "received", payload_hash):
+        return {"ok": True, "duplicate": True, "event_id": event_id}
+
     outcome = str(payload.get("outcome") or status)[:80]
     store.update_voice_session(session_id, status=status, outcome=outcome, duration_seconds=max(0, duration))
     conv = store.get_conversation(session["conversation_id"])
     if conv:
-        store.add_timeline(conv["awb"], f"voice_call_{status}", {"conversation_id": conv["id"], "voice_session_id": session_id})
-    return {"ok": True, "session_id": session_id, "status": status}
+        store.add_timeline(conv["awb"], f"voice_call_{status}", {"conversation_id": conv["id"], "voice_session_id": session_id, "event_id": event_id})
+    return {"ok": True, "duplicate": False, "session_id": session_id, "status": status, "event_id": event_id}
 
 
 @app.post("/api/system/health/tms")
@@ -983,12 +1088,34 @@ def evaluation_results():
 
 
 @app.put("/api/brands/{brand_id}")
-def update_brand(brand_id: str, body: BrandRequest):
+def update_brand(brand_id: str, body: BrandRequest, request: Request):
     if body.id != brand_id:
         raise HTTPException(422, "Brand id in path and body must match")
     config = body.model_dump(exclude={"id", "name", "enabled"})
     store.save_brand(body.id, body.name, body.enabled, config)
+    store.add_audit_log(_operator_actor(request), "brand_updated", body.id, {"name": body.name, "enabled": body.enabled})
     return next(brand for brand in store.list_brands() if brand["id"] == body.id)
+
+
+@app.post("/api/voice/consent")
+def record_voice_consent(body: VoiceConsentRequest, request: Request):
+    conv = store.get_conversation(body.conversation_id)
+    if not conv:
+        raise HTTPException(404, "Conversation not found")
+    store.set_voice_consent(body.conversation_id, body.consented, body.source, body.dnd_status)
+    store.add_audit_log(
+        _operator_actor(request), "voice_consent_updated", body.conversation_id,
+        {"consented": body.consented, "source": body.source, "dnd_status": body.dnd_status},
+    )
+    return store.get_voice_consent(body.conversation_id)
+
+
+@app.get("/api/voice/consent/{conversation_id}")
+def get_voice_consent_route(conversation_id: str):
+    record = store.get_voice_consent(conversation_id)
+    if not record:
+        return {"conversation_id": conversation_id, "consented": 0, "dnd_status": "unknown", "source": None}
+    return record
 
 
 @app.get("/api/voice/sessions")
@@ -996,8 +1123,124 @@ def voice_sessions():
     return store.list_voice_sessions()
 
 
+@app.post("/api/voice/fallback/run")
+def run_voice_fallback(body: VoiceFallbackRequest | None = None, x_operator_id: str | None = Header(default=None, alias="X-Operator-Id")):
+    """Initiate outbound voice calls for unresolved, non-responsive NDR conversations.
+
+    Defaults strictly to limit=1 (bulk=False) so manual/operator runs cannot accidentally
+    trigger bulk sessions. Pass conversation_id to target a single conversation.
+    """
+    req = body or VoiceFallbackRequest()
+    effective_limit = req.limit if req.bulk else 1
+    timeout_mins = req.timeout_minutes if req.timeout_minutes is not None else VOICE_NO_RESPONSE_TIMEOUT_MINUTES
+    now_utc = datetime.now(timezone.utc)
+    provider = get_voice_provider(VOICE_PROVIDER)
+    existing_sessions = store.list_voice_sessions()
+    attempts_by_conv = Counter(row["conversation_id"] for row in existing_sessions)
+
+    candidates = store.list_conversations()
+    if req.conversation_id:
+        candidates = [c for c in candidates if c["id"] == req.conversation_id]
+
+    eligible = 0
+    failed = 0
+    triggered = []
+    skipped = Counter()
+    callback = req.callback_url or VOICE_STATUS_CALLBACK_URL or None
+
+    for conv in candidates:
+        cid = conv["id"]
+        if conv["state"] not in ("started", "awaiting_slot", "awaiting_address", "open"):
+            skipped["closed_or_resolved"] += 1
+            continue
+        if conv["opted_out"]:
+            skipped["opted_out"] += 1
+            continue
+        if conv["human_takeover"]:
+            skipped["human_takeover"] += 1
+            continue
+        msgs = store.get_messages(cid)
+        if any(m["sender"] == "customer" for m in msgs):
+            skipped["customer_replied"] += 1
+            continue
+        anchor_ts = _parse_iso_utc(msgs[-1]["created_at"] if msgs else conv["created_at"])
+        if not anchor_ts or (now_utc - anchor_ts).total_seconds() < timeout_mins * 60:
+            skipped["within_timeout"] += 1
+            continue
+        if attempts_by_conv[cid] >= VOICE_MAX_ATTEMPTS_PER_CONVERSATION:
+            skipped["max_attempts"] += 1
+            continue
+
+        phone = (req.phone_numbers.get(cid) or "").strip()
+        if provider.is_live:
+            if not is_within_calling_window():
+                skipped["outside_calling_window"] += 1
+                continue
+            digits = re.sub(r"\D", "", phone)
+            if len(digits) < 10:
+                skipped["missing_or_invalid_phone"] += 1
+                continue
+            consent = store.get_voice_consent(cid)
+            if VOICE_REQUIRE_CONSENT and (not consent or not consent["consented"]):
+                skipped["missing_consent"] += 1
+                continue
+            if VOICE_DND_CHECK_ENABLED and (not consent or consent["dnd_status"] != "clear"):
+                skipped["dnd_not_clear"] += 1
+                continue
+
+        eligible += 1
+        if len(triggered) >= effective_limit:
+            skipped["limit_reached"] += 1
+            continue
+
+        idem_key = f"voice-fallback:{cid}"
+        if not store.record_webhook_event(idem_key, "voice_fallback", "initiate", "claimed", hashlib.sha256(idem_key.encode()).hexdigest()):
+            skipped["already_triggered"] += 1
+            continue
+
+        session_id = str(uuid.uuid4())
+        try:
+            call = provider.initiate_outbound(session_id, conv["language"], to_number=phone or None, callback_url=callback)
+            status = call["status"]
+        except Exception as exc:
+            status = "failed"
+            failed += 1
+            log.warning("voice fallback failed conversation=%s error_type=%s", cid, type(exc).__name__)
+
+        store.create_voice_session(session_id, cid, VOICE_PROVIDER, status)
+        store.add_timeline(
+            conv["awb"],
+            "voice_session_started" if status != "failed" else "voice_session_failed",
+            {"conversation_id": cid, "voice_session_id": session_id, "provider": VOICE_PROVIDER, "trigger": "no_response_fallback"},
+        )
+        attempts_by_conv[cid] += 1
+        triggered.append({"conversation_id": cid, "session_id": session_id, "status": status, "live": provider.is_live})
+
+    store.add_audit_log(
+        _actor_from_header(x_operator_id), "voice_fallback_run", req.conversation_id,
+        {
+            "provider": VOICE_PROVIDER, "live": provider.is_live, "bulk": req.bulk, "limit": effective_limit,
+            "eligible": eligible, "triggered_count": len(triggered), "failed_count": failed, "skipped": dict(skipped),
+        },
+    )
+    return {
+        "provider": VOICE_PROVIDER,
+        "live": provider.is_live,
+        "bulk": req.bulk,
+        "limit": effective_limit,
+        "conversation_id": req.conversation_id,
+        "timeout_minutes": timeout_mins,
+        "eligible": eligible,
+        "skipped_count": sum(skipped.values()),
+        "triggered_count": len(triggered),
+        "failed_count": failed,
+        "triggered": triggered,
+        "skipped": dict(skipped),
+    }
+
+
 @app.post("/api/voice/sessions")
-def voice_start(body: VoiceStartRequest):
+def voice_start(body: VoiceStartRequest, x_operator_id: str | None = Header(default=None, alias="X-Operator-Id")):
     conv = store.get_conversation(body.conversation_id)
     if not conv:
         raise HTTPException(404, "Conversation not found")
@@ -1008,14 +1251,23 @@ def voice_start(body: VoiceStartRequest):
     prior_attempts = sum(1 for row in store.list_voice_sessions() if row["conversation_id"] == conv["id"])
     if prior_attempts >= VOICE_MAX_ATTEMPTS_PER_CONVERSATION:
         raise HTTPException(409, "A voice session was already attempted for this conversation")
-    if VOICE_PROVIDER != "mock" and not is_within_calling_window():
-        raise HTTPException(409, "Outside permitted Asia/Kolkata calling window")
-    if VOICE_PROVIDER != "mock" and VOICE_REQUIRE_CONSENT:
-        raise HTTPException(409, "Customer voice consent record is required before placing a live call")
+    if VOICE_PROVIDER != "mock":
+        if not is_within_calling_window():
+            raise HTTPException(409, "Outside permitted Asia/Kolkata calling window")
+        consent = store.get_voice_consent(conv["id"])
+        if VOICE_REQUIRE_CONSENT and (not consent or not consent["consented"]):
+            raise HTTPException(409, "Valid customer voice consent record is required before placing a live call")
+        if VOICE_DND_CHECK_ENABLED and (not consent or consent["dnd_status"] != "clear"):
+            raise HTTPException(409, "DND eligibility is not verified clear; refusing live outbound call")
     session_id = str(uuid.uuid4())
     try:
         provider = get_voice_provider(VOICE_PROVIDER)
-        call = provider.initiate_outbound(session_id, conv["language"])
+        call = provider.initiate_outbound(
+            session_id,
+            conv["language"],
+            to_number=body.to_number,
+            callback_url=body.callback_url,
+        )
         status = call["status"]
     except Exception as exc:
         provider = None
@@ -1024,10 +1276,11 @@ def voice_start(body: VoiceStartRequest):
     store.create_voice_session(session_id, conv["id"], VOICE_PROVIDER, status)
     store.add_timeline(conv["awb"], "voice_session_started" if status != "failed" else "voice_session_failed",
                        {"conversation_id": conv["id"], "voice_session_id": session_id, "provider": VOICE_PROVIDER})
+    store.add_audit_log(_actor_from_header(x_operator_id), "voice_session_initiated", session_id, {"conversation_id": conv["id"], "provider": VOICE_PROVIDER, "status": status})
     greeting = store.get_messages(conv["id"])[-1]["text"] if store.get_messages(conv["id"]) else ""
     speech = provider.synthesize(greeting, conv["language"]) if provider else None
     return {"session_id": session_id, "status": status, "provider": VOICE_PROVIDER, "live": bool(provider and provider.is_live), "speech_preview": speech,
-            "message": "Mock voice session only; no call was placed." if VOICE_PROVIDER == "mock" else "Voice provider call initiated."}
+            "message": "Mock voice session only; no call was placed." if VOICE_PROVIDER == "mock" else ("Voice provider call initiated." if status != "failed" else "Voice call initiation failed.")}
 
 
 @app.post("/api/voice/sessions/{session_id}/transcript")

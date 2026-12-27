@@ -64,6 +64,11 @@ def init_db():
           id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, action TEXT NOT NULL,
           target_id TEXT, details_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS voice_consent (
+          conversation_id TEXT PRIMARY KEY, consented INTEGER NOT NULL DEFAULT 0,
+          source TEXT NOT NULL, dnd_status TEXT NOT NULL DEFAULT 'unknown',
+          recorded_at TEXT NOT NULL
+        );
         """)
         # Safe in-place migrations for databases created by the original MVP.
         columns = {row[1] for row in db.execute("PRAGMA table_info(conversations)")}
@@ -447,6 +452,25 @@ def list_audit_logs(limit=50):
              "details": json.loads(r[4] or "{}"), "created_at": r[5]}
             for r in rows
         ]
+
+
+def set_voice_consent(conversation_id, consented, source, dnd_status="unknown"):
+    clean_dnd = dnd_status if dnd_status in ("clear", "blocked", "unknown") else "unknown"
+    with _lock, connect() as db:
+        db.execute(
+            """INSERT INTO voice_consent(conversation_id,consented,source,dnd_status,recorded_at)
+               VALUES(?,?,?,?,?)
+               ON CONFLICT(conversation_id) DO UPDATE SET
+                 consented=excluded.consented, source=excluded.source,
+                 dnd_status=excluded.dnd_status, recorded_at=excluded.recorded_at""",
+            (conversation_id, int(bool(consented)), str(source)[:80], clean_dnd, now_iso()),
+        )
+
+
+def get_voice_consent(conversation_id):
+    with connect() as db:
+        row = db.execute("SELECT * FROM voice_consent WHERE conversation_id=?", (conversation_id,)).fetchone()
+        return dict(row) if row else None
 
 
 def purge_expired_conversations(retention_days):

@@ -886,7 +886,7 @@ export default function Home() {
                         <span className={badgeClass(c.state)}>{statusLabel(c.state)}</span>
                       </div>
                       <div className="conv-item-meta">{c.customer_name || 'Customer'} · {c.brand_id || 'default'} · {c.language.toUpperCase()}</div>
-                      <div className="conv-item-meta">{statusLabel(c.reason)}{c.human_takeover === 1 ? ' · Human handling' : ''}</div>
+                      <div className="conv-item-meta">{statusLabel(c.reason)}{c.human_takeover === 1 ? ' · Human handling' : ''}{c.outcome?.escalation_reason === 'CUSTOMER_REQUESTED_HUMAN' ? ' · Customer requested human' : ''}</div>
                     </button>
                   ))}
                 </div>
@@ -913,6 +913,9 @@ export default function Home() {
                           {detail.human_takeover === 1
                             ? <span className="badge badge-warning">Human Operator Active · AI Paused</span>
                             : <span className="badge badge-info">AI Agent Active</span>}
+                          {detail.outcome?.escalation_reason === 'CUSTOMER_REQUESTED_HUMAN' && (
+                            <> <span className="badge badge-danger">CUSTOMER_REQUESTED_HUMAN</span></>
+                          )}
                         </div>
                       </div>
                       <div style={{ display: 'flex', gap: 8 }}>

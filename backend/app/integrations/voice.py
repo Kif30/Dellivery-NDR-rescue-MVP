@@ -5,6 +5,7 @@ Mock mode never dials a phone number or produces audio bytes.
 Real adapters require backend credentials, signed webhooks, consent, DND eligibility,
 and an active Asia/Kolkata calling window before placing a live call.
 """
+import base64
 import hashlib
 import hmac
 import uuid
@@ -113,6 +114,19 @@ class TwilioVoiceProvider(VoiceProvider):
         if not VOICE_WEBHOOK_SECRET:
             return False
         return _verify_hmac(raw_body, signature_header, VOICE_WEBHOOK_SECRET)
+
+    @staticmethod
+    def verify_twilio_signature(url: str, params: dict, signature_header: str, auth_token: str | None = None) -> bool:
+        """Official Twilio X-Twilio-Signature validation: HMAC-SHA1(URL + sorted key/val pairs) base64."""
+        token = auth_token if auth_token is not None else TWILIO_AUTH_TOKEN
+        if not token or not signature_header or not url:
+            return False
+        data = url
+        for key in sorted(params.keys()):
+            data += f"{key}{params[key]}"
+        digest = hmac.new(token.encode("utf-8"), data.encode("utf-8"), hashlib.sha1).digest()
+        expected = base64.b64encode(digest).decode("ascii")
+        return hmac.compare_digest(expected, signature_header.strip())
 
 
 class ExotelVoiceProvider(VoiceProvider):

@@ -79,6 +79,7 @@ FLOW_TEXT = {
         "date_sunday": "Sorry, deliveries are not available on Sundays ({weekday}, {date}). Please choose one of these available dates: {options}.",
         "date_out_of_range": "Sorry, {weekday}, {date} is outside our allowed delivery window (next {window} days). Please choose one of these available dates: {options}.",
         "reattempt_confirm": "I can schedule delivery for {weekday}, {date} in the {slot} slot. Shall I confirm this? Reply YES or NO.",
+        "human_handoff": "Absolutely. I'll connect you with a human support agent. Your conversation has been flagged for human assistance. Please wait while our support team takes over.",
     },
     "hi": {
         "rto_confirm": "समझ गया। क्या आप डिलीवरी रोककर पार्सल विक्रेता को वापस भेजने की पुष्टि करते हैं? पुष्टि के लिए YES या रद्द करने के लिए NO लिखें।",
@@ -93,6 +94,7 @@ FLOW_TEXT = {
         "pincode_unsupported": "इस पिनकोड पर डिलीवरी की पुष्टि नहीं हो सकी। कृपया दूसरा 6 अंकों का पिनकोड भेजें या सहायता माँगें।",
         "voice_unclear": "आवाज़ साफ़ समझ नहीं आई। सहायता टीम जल्द मदद करेगी।",
         "address_missing": "धन्यवाद। पता सत्यापित करने के लिए कृपया {missing} भेजें।",
+        "human_handoff": "बिल्कुल। मैं आपको एक मानव सहायता एजेंट से जोड़ रहा हूँ। आपकी बातचीत को सहायता टीम के लिए चिह्नित कर दिया गया है। कृपया प्रतीक्षा करें।",
     },
     "hinglish": {
         "rto_confirm": "Samajh gaya. Kya aap delivery rok kar parcel seller ko return karne ki pushti karte hain? YES confirm ke liye ya NO cancel ke liye bhejein.",
@@ -107,6 +109,7 @@ FLOW_TEXT = {
         "ask_date_only": "Theek hai, {slot} slot. Kaun si date best rahegi? Available dates: {options}.",
         "date_sunday": "Sorry, Sunday ({weekday}, {date}) ko delivery available nahi hai. Please in available dates mein se choose karein: {options}.",
         "date_out_of_range": "Sorry, {weekday}, {date} allowed delivery window (next {window} days) ke bahar hai. Please in available dates mein se choose karein: {options}.",
+        "human_handoff": "Bilkul. Main aapko human support agent se connect kar raha hoon. Aapki conversation support team ke liye flag kar di gayi hai. Please wait karein jab tak hamari team takeover karti hai.",
     },
     "ta": {
         "rto_confirm": "புரிந்தது. விநியோகத்தை நிறுத்தி பார்சலை விற்பனையாளருக்குத் திருப்புவதை உறுதிப்படுத்துகிறீர்களா? உறுதிக்கு YES அல்லது ரத்துசெய்ய NO என அனுப்பவும்.",
@@ -121,6 +124,7 @@ FLOW_TEXT = {
         "ask_date_only": "சரி, {slot} நேரம். எந்தத் தேதி வசதியானது? கிடைக்கும் தேதிகள்: {options}.",
         "date_sunday": "மன்னிக்கவும், ஞாயிற்றுக்கிழமை ({weekday}, {date}) விநியோகம் இல்லை. கிடைக்கும் தேதிகளில் ஒன்றைத் தேர்வுசெய்யவும்: {options}.",
         "date_out_of_range": "மன்னிக்கவும், {weekday}, {date} அனுமதிக்கப்பட்ட விநியோக வரம்பிற்கு (அடுத்த {window} நாட்கள்) வெளியே உள்ளது. கிடைக்கும் தேதிகளில் ஒன்றைத் தேர்வுசெய்யவும்: {options}.",
+        "human_handoff": "நிச்சயமாக. நான் உங்களை மனித ஆதரவு முகவருடன் இணைக்கிறேன். உங்கள் உரையாடல் உதவிக்குறிக்கப்பட்டுள்ளது. எங்கள் ஆதரவுக் குழு பொறுப்பேற்கும் வரை காத்திருக்கவும்.",
     },
 }
 
@@ -360,9 +364,34 @@ def _has_negated_address(s):
     ))
 
 
+def _is_human_handoff_request(s):
+    phrases = (
+        # English
+        "real person", "talk to a person", "speak to a person", "talk to person",
+        "speak to a human", "talk to a human", "human please", "human agent",
+        "connect me to an agent", "talk to an agent", "speak to an agent", "speak with an agent",
+        "customer support", "customer care", "live agent", "support agent", "human support",
+        "transfer me", "someone real", "stop talking to a bot", "don't want to talk to a bot",
+        "dont want to talk to a bot", "no bot", "not a bot", "talk to someone", "speak to someone",
+        # Hinglish / Hindi (romanized + Devanagari)
+        "insaan se baat", "insan se baat", "kisi insaan", "agent se baat", "human se baat",
+        "customer care se", "support se baat", "bot se baat nahi", "kisi se baat karni",
+        "इंसान से बात", "एजेंट से बात", "कस्टमर केयर", "किसी से बात करनी",
+        # Tamil
+        "மனிதருடன் பேச", "மனிதர்", "ஆதரவு முகவர்", "வாடிக்கையாளர் சேவை", "யாராவது பேச",
+        "human kitta", "agent kitta", "support kitta", "pesanum",
+    )
+    if any(p in s for p in phrases):
+        return True
+    if re.search(r'\b(human|agent|representative|operator)\b', s) and re.search(r'\b(talk|speak|connect|transfer|want|need|please|help|call)\b', s):
+        return True
+    return False
+
+
 def detect_intent(text):
     s = text.lower().strip()
     if s == "stop" or s.startswith("stop ") or s in ("unsubscribe", "opt out", "opt-out", "stop messages", "stop sending") or s in ("रोकें", "बंद करो", "நிறுத்து"): return "stop"
+    if _is_human_handoff_request(s): return "human_handoff"
     if s in ("no", "nope", "नहीं", "இல்லை", "nahi", "nahin"): return "no"
     if any(x in s for x in ["not ordered", "didn't order", "did not order", "cancel", "don't want", "do not want", "refuse", "decline", "வேண்டாம்", "நहीं चाहिए", "nahi chahiye", "nahin chahiye"]): return "refuse"
     if not _has_negated_address(s) and any(x in s for x in ["address", "पता", "முகவரி", "landmark", "pin code", "pincode"]): return "address"
@@ -391,7 +420,7 @@ def get_intent_details(text, language, current_state, history=None, pending=None
     relative_date = detect_relative_date(text)
     deterministic_slot = detect_slot(text)
     # Fast-path unambiguous safety/control inputs without an LLM call.
-    if deterministic_intent in ("stop", "no", "yes", "uncertain", "refuse", "abuse", "address", "prepaid"):
+    if deterministic_intent in ("stop", "human_handoff", "no", "yes", "uncertain", "refuse", "abuse", "address", "prepaid"):
         return {
             "intent": deterministic_intent,
             "date_text": relative_date,
@@ -422,7 +451,7 @@ def get_intent_details(text, language, current_state, history=None, pending=None
                         "date_text": relative_date, "slot": deterministic_slot, "confirmation_status": "none"}
             mapping = {
                 "reschedule": "reattempt", "address": "address", "prepaid": "prepaid",
-                "refuse": "refuse", "stop": "stop", "abuse": "abuse",
+                "refuse": "refuse", "stop": "stop", "abuse": "abuse", "human_handoff": "human_handoff",
                 "confirm": "yes", "reject": "no", "question": "question",
             }
             mapped_intent = mapping.get(result.get("intent"), "unknown")
@@ -608,6 +637,21 @@ def response(cid, text):
 
     if intent == "stop":
         return [{"__action":"opt-out","payload":{"reason":"Customer requested STOP"},"success_message":t["stop"]}]
+    if intent == "human_handoff":
+        existing_outcome = json.loads(conv["outcome_json"] or "{}") if conv.get("outcome_json") else {}
+        existing_outcome["escalation_reason"] = "CUSTOMER_REQUESTED_HUMAN"
+        store.update_conversation(
+            cid,
+            state="needs_human",
+            human_takeover=1,
+            outcome_json=json.dumps(existing_outcome),
+        )
+        store.add_timeline(
+            conv["awb"],
+            "human_handoff_requested",
+            {"conversation_id": cid, "reason": "CUSTOMER_REQUESTED_HUMAN"},
+        )
+        return [flow_text(lang, "human_handoff", brand_config.get("config") if brand_config else None)]
     if intent == "abuse":
         store.update_conversation(cid, state="closed_abuse")
         return [t["refuse"]]
