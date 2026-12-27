@@ -12,6 +12,20 @@ Dellivery NDR Rescue addresses this problem using an AI-powered conversational a
 
 The application also provides an operations dashboard where teams can monitor shipments, review customer conversations, and take over cases requiring human intervention.
 
+## Temporary Evaluator Access
+
+> **Warning:** This is a **temporary demonstration configuration**, not a production security design. Authentication **must be restored or replaced with a secure evaluator access mechanism before production deployment.**
+
+To make evaluation straightforward during review, authentication is temporarily relaxed for the dashboard and permitted demo workflows:
+
+- **No login required for evaluators:** Evaluators can open and use the deployed dashboard without entering an access token.
+- **Publicly accessible dashboard and demo endpoints:** The following endpoints are currently accessible without authentication:
+  - **Read-only `GET` endpoints:** `/api/metrics`, `/api/overview`, `/api/analytics`, `/api/brands`, `/api/evaluation`, `/api/conversations`, `/api/conversations/*`, `/api/shipments/*`, `/api/voice/sessions`, `/api/ndr/sync/status`, `/api/ndr/sync/status/*`, `/api/system/health`, and `/api/settings` (non-secret status/config only).
+  - **Interactive demo `POST` endpoints (rate-limited):** `/api/ndr/sync`, `/api/conversations/start`, `/api/conversations/{id}/messages`, `/api/conversations/{id}/simulate`, `/api/conversations/{id}/takeover`, and `/api/conversations/{id}/operator-reply` (limited to 60 requests/minute per client IP; returns `429` if exceeded).
+- **Interactive AI and NDR testing:** Evaluators can view shipments and conversations, interact with the AI agent across supported languages (English, Hindi, Hinglish, and Tamil), test supported NDR resolution workflows (delivery reattempt, address correction, prepaid conversion, and RTO), inspect timelines and writebacks, and use human takeover controls.
+- **Protected administrative and sensitive endpoints:** All other `/api/*` endpoints (excluding `/api/webhooks/*`) remain protected by `API_ACCESS_TOKEN` (`Authorization: Bearer <API_ACCESS_TOKEN>`), including `/api/audit-logs`, `/api/voice/consent/*`, `/api/admin/retention/run`, `PUT /api/brands/*`, `/api/reminders/run`, `POST /api/voice/sessions`, `/api/voice/fallback/run`, and `/api/system/health/tms`. Secrets (`API_ACCESS_TOKEN`, `TMS_API_KEY`, Groq credentials) are never exposed in responses, client bundles, or logs.
+- **Customer PII protection:** Customer PII must remain masked across logs, LLM prompts, and responses.
+
 ## Key Features
 
 ### AI-powered customer conversations
