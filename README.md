@@ -1,63 +1,298 @@
 # Dellivery NDR Rescue
 
-FastAPI and Next.js operations platform for delivery exceptions (NDR). It ingests NDRs from the Dellivery TMS (via polling sync and signed webhooks), guides customers through a multilingual context-aware AI conversation (English, Hindi, Hinglish, Tamil), validates critical payloads deterministically, writes confirmed actions back to the TMS idempotently, and provides a full operations console.
+**An AI-powered Non-Delivery Report (NDR) resolution system designed to reduce Return to Origin (RTO) shipments through intelligent, multilingual customer conversations.**
+
+## Overview
+
+Failed delivery attempts create additional operational costs, increase delivery delays, and contribute to Return to Origin (RTO) shipments.
+
+Dellivery NDR Rescue addresses this problem using an AI-powered conversational agent that communicates with customers, understands delivery-related issues, collects the necessary information, and coordinates delivery resolutions through a Transport Management System (TMS).
+
+The application also provides an operations dashboard where teams can monitor shipments, review customer conversations, and take over cases requiring human intervention.
+
+## Key Features
+
+### AI-powered customer conversations
+- Understands customer intent using an LLM.
+- Supports English, Hindi, Hinglish, and Tamil.
+- Handles delivery-related queries and reason-specific NDR workflows.
+- Extracts structured information from customer messages.
+- Requests customer confirmation before operational actions.
+- Supports customer-requested human assistance.
+
+### NDR resolution
+- Delivery reattempt scheduling.
+- Address correction.
+- Prepaid payment-mode conversion.
+- Customer refusal and RTO workflows.
+- Customer opt-out handling.
+
+### TMS integration
+- Retrieves NDR and shipment information.
+- Performs shipment updates through TMS APIs.
+- Supports pagination and retry handling.
+- Uses idempotency to prevent duplicate write operations.
+- Maintains shipment and conversation timelines.
+
+### Operations dashboard
+- NDR shipment monitoring.
+- Shipment search and filtering.
+- Conversation history and status.
+- Human takeover functionality.
+- Operational metrics and monitoring.
+- Voice fallback session monitoring.
+
+### Safety and reliability
+- PII masking.
+- Explicit customer confirmation before operational actions.
+- STOP opt-out handling.
+- Human escalation.
+- Idempotent write operations.
+- API authentication and audit logging.
+
+### Voice fallback
+- Identifies eligible unanswered conversations.
+- Supports configurable no-response timeouts.
+- Checks consent, DND status, calling windows, and attempt limits.
+- Includes provider adapters for Twilio and Exotel.
+- Includes a mock provider for testing.
+
+**Note:** Voice and messaging integrations use mock providers by default. Live customer communication requires the corresponding provider credentials and compliance configuration.
 
 ## Architecture
 
-- `backend/app/main.py` — FastAPI API routes, webhooks, `GET /api/overview`, analytics, brands, voice orchestration, audit logs, retention, and health checks.
-- `backend/app/agents/agent.py` — Multilingual conversation state machine, natural-language IST date/slot extraction, natural-language address extraction, confirmation/negation safeguards, and PII masking.
-- `backend/app/integrations/tms.py` — Resilient TMS HTTP client (30 req/min shared pacing, `429 Retry-After`, exponential backoff, pagination, `register_webhook`, SHA-256 idempotent writes).
-- `backend/app/integrations/llm.py` — Context-aware Groq structured JSON NLU (`understand_message`) with strict schema validation.
-- `backend/app/integrations/messaging.py` — Provider-neutral messaging architecture (`MockMessagingProvider`, `WhatsAppCloudProvider`) with HMAC webhook verification.
-- `backend/app/integrations/voice.py` — Provider-neutral voice adapters (`MockVoiceProvider`, `TwilioVoiceProvider`, `ExotelVoiceProvider`) with `Asia/Kolkata` calling-window checks, consent gating, and HMAC webhook verification.
-- `backend/app/db/store.py` — SQLite persistence, safe additive migrations, `ndr_id` partial unique index, duplicate cleanup migration, `webhook_events`, `audit_logs`, and performance indexes.
-- `backend/evaluation/` — Synthetic 23-case and 102-case evaluation corpora (JSON, CSV, Markdown reports). Clearly labelled **synthetic** (official 300-conversation dataset is not included).
-- `frontend/app/` — Next.js 15 enterprise operations console with 11 sections, collapsible sidebar, Overview command centre, shipment table, conversation/simulation/takeover workspace, transcript viewer modal, evaluation, brands, voice, health, and settings.
-
-See [docs/discovery.md](docs/discovery.md) and [docs/voice-provider.md](docs/voice-provider.md).
-
-## Quick Start
-
-### Backend (PowerShell, from `backend/`)
-```powershell
-..\.venv\Scripts\python.exe run.py
+```text
+                TMS / NDR Events
+                       |
+                       v
+              FastAPI Backend
+                       |
+              NDR Orchestrator
+                       |
+             AI Conversation Agent
+                       |
+             Intent & Slot Extraction
+                       |
+              Customer Confirmation
+                       |
+                TMS Integration
+                       |
+                TMS Writeback
+                       |
+             Conversation Timeline
+                       |
+                       v
+              Operations Dashboard
 ```
-API listens on `http://localhost:8000` (OpenAPI docs at `/docs`, liveness at `/health`).
 
-### Frontend (PowerShell, from `frontend/`)
+Customer communication providers can be connected through the messaging and voice integration layers.
+
+## Technology Stack
+
+| Component | Technology |
+|---|---|
+| Frontend | Next.js |
+| Backend | Python, FastAPI |
+| AI / LLM | Groq API |
+| Database | SQLite |
+| API Integration | REST APIs |
+| Testing | Pytest |
+| Frontend Build | Next.js |
+| Version Control | Git, GitHub |
+
+## Project Structure
+
+```text
+dellivery-ndr-rescue-mvp/
+│
+├── backend/
+│   ├── app/
+│   ├── tests/
+│   ├── run.py
+│   └── requirements.txt
+│
+├── frontend/
+│   ├── app/
+│   ├── components/
+│   ├── public/
+│   └── package.json
+│
+├── .venv/
+├── .gitignore
+└── README.md
+```
+
+*The structure above is a high-level overview; individual files and modules may vary.*
+
+## Getting Started
+
+### Prerequisites
+
+- Python 3.11 or compatible version.
+- Node.js and npm.
+- Git.
+- TMS sandbox API credentials.
+- Groq API key.
+
+### 1. Clone the repository
+
+```bash
+git clone https://github.com/Kif30/Dellivery-NDR-rescue-mvp.git
+
+cd Dellivery-NDR-rescue-mvp
+```
+
+### 2. Set up the backend
+
+Create a virtual environment:
+
+```bash
+python -m venv .venv
+```
+
+Activate it on Windows:
+
 ```powershell
+.venv\Scripts\Activate.ps1
+```
+
+Install dependencies:
+
+```bash
+cd backend
+
+pip install -r requirements.txt
+```
+
+Create a `.env` file in the backend directory and configure the required environment variables:
+
+```env
+TMS_API_KEY=your_tms_api_key
+GROQ_API_KEY=your_groq_api_key
+```
+
+Add the other configuration values required by your environment, including authentication, provider, and webhook settings.
+
+Start the backend:
+
+```bash
+python run.py
+```
+
+Backend API documentation:
+
+http://localhost:8000/docs
+
+### 3. Set up the frontend
+
+Open another terminal:
+
+```bash
+cd frontend
+
+npm install
+
 npm run dev
 ```
-Open `http://localhost:3000`.
 
-## Key Environment Variables (Names Only)
+Open the application:
 
-Configure in `backend/.env` (never commit secrets):
-- **Core / Security:** `APP_ENV`, `API_ACCESS_TOKEN` (required outside `development`/`dev`/`local`/`test`), `FRONTEND_ORIGINS`, `DATABASE_URL`, `DATA_RETENTION_DAYS`, `EVAL_ENABLED`
-- **TMS:** `TMS_BASE_URL`, `TMS_API_KEY`, `TMS_WEBHOOK_SECRET`
-- **LLM:** `LLM_PROVIDER`, `LLM_MODEL`, `GROQ_API_KEY`, `GROQ_BASE_URL`
-- **Financial Assumptions:** `COST_PER_RTO`, `COD_FIRST_ATTEMPT_FAILURE_RATE`, `MESSAGE_COST`, `LLM_COST_PER_CONVERSATION`, `OPERATIONAL_COST_PER_CONVERSATION`, `OPERATIONAL_COST_IS_ACTUAL`
-- **Messaging:** `MESSAGING_PROVIDER` (`mock` | `whatsapp_cloud`), `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_WEBHOOK_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET`
-- **Voice & Compliance:** `VOICE_PROVIDER` (`mock` | `twilio` | `exotel`), `VOICE_WEBHOOK_SECRET`, `VOICE_CALL_WINDOW_START_HOUR`, `VOICE_CALL_WINDOW_END_HOUR`, `VOICE_REQUIRE_CONSENT`, `VOICE_DND_CHECK_ENABLED`, `VOICE_MAX_ATTEMPTS_PER_CONVERSATION`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, `EXOTEL_API_KEY`, `EXOTEL_API_TOKEN`, `EXOTEL_SID`, `EXOTEL_CALLER_ID`
+http://localhost:3000
 
-## Tests & Evaluation
+## Running Tests
 
-```powershell
-# Backend tests (from backend/)
-..\.venv\Scripts\python.exe -m pytest -q
+From the backend directory:
 
-# Synthetic 23-case report (JSON, CSV, Markdown)
-..\.venv\Scripts\python.exe run_evaluation.py
+```bash
+python -m pytest -q
+```
 
-# Synthetic 102-case conversational NLU report
-..\.venv\Scripts\python.exe run_conversational_eval.py
+The current backend test suite has **106 passing tests**.
 
-# Frontend production build (from frontend/)
+Build the frontend for production:
+
+```bash
 npm run build
 ```
 
-## Real vs. Mocked Status
+## Evaluation and API Testing
 
-- **Real:** FastAPI API, SQLite persistence & migrations, `ndr_id` deduplication, TMS polling sync + idempotent writes, Groq context-aware NLU, IST date/slot & natural-language address engines, reminder claiming, human takeover mutual exclusion, Next.js dashboard, HMAC webhook endpoints (`/api/webhooks/tms`, `/api/webhooks/messaging`, `/api/webhooks/voice/status`), audit logging, and retention purge.
-- **Mocked / Requires External Credentials:** Live WhatsApp Cloud delivery (requires Meta credentials), live telephony/STT/TTS via Twilio or Exotel (requires provider credentials, TRAI/DLT/DND compliance, and customer consent records), and official 300-conversation evaluation dataset (synthetic corpora used instead).
-- **Single-process pilot limitation:** SQLite and in-memory rate-limit/sync locks are designed for a single worker process; multi-instance production deployments should use PostgreSQL and a shared queue/rate limiter.
+The backend exposes evaluation endpoints for testing customer conversations.
+
+Start an NDR conversation:
+
+```http
+POST /api/eval/conversations
+```
+
+Example request:
+
+```json
+{
+  "awb": "YOUR_AWB_NUMBER",
+  "tms_api_key": "YOUR_TMS_API_KEY"
+}
+```
+
+Send a customer message:
+
+```http
+POST /api/eval/conversations/{conversation_id}/messages
+```
+
+Example request:
+
+```json
+{
+  "text": "Please reschedule my delivery for tomorrow evening."
+}
+```
+
+These endpoints support testing the conversation workflow and agent responses.
+
+## Design Decisions
+
+**1. Confirmation before execution**
+
+The agent should not directly execute an operational action based only on an interpreted customer message. It collects the required information, validates it, and obtains confirmation.
+
+**2. Separation of AI and business logic**
+
+The LLM handles natural-language understanding, while the backend controls validation, business rules, and TMS operations.
+
+**3. Idempotent operations**
+
+Idempotency keys and event deduplication help prevent duplicate actions during retries or repeated event processing.
+
+**4. Human-in-the-loop**
+
+Cases requiring human judgement can be transferred to the operations team.
+
+**5. Provider abstraction**
+
+Messaging and voice providers are separated from the core conversation workflow, allowing external integrations to be configured independently.
+
+## Current Limitations
+
+- Live WhatsApp messaging requires external provider configuration.
+- Live voice calling requires Twilio or Exotel credentials and compliance setup.
+- Mock providers are used for local integration testing.
+- Production deployment would require further security hardening, operational monitoring, and scaling validation.
+- Real-world performance must be evaluated through a controlled pilot using actual delivery outcomes.
+
+## Future Improvements
+
+- Complete live WhatsApp integration.
+- Enable production voice communication.
+- Improve agent evaluation using real customer conversation datasets.
+- Introduce advanced analytics for shipment recovery.
+- Add stronger role-based access control.
+- Expand operational monitoring and scalability.
+
+## Project Objective
+
+The objective is to demonstrate how AI-powered customer communication can help logistics operations resolve failed delivery attempts, improve customer experience, reduce manual intervention, and ultimately minimise RTO shipments.
+
+---
+
+**Built as an AI-powered NDR Rescue MVP.**
