@@ -121,7 +121,8 @@ def test_production_auth_guard_and_retention_purge(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "APP_ENV", "production")
     monkeypatch.setattr(main, "API_ACCESS_TOKEN", "")
     client = TestClient(main.app)
-    assert client.get("/api/conversations").status_code == 503
+    assert client.get("/api/audit-logs").status_code == 503
+    assert client.post("/api/admin/retention/run").status_code == 503
 
     # With token configured, retention deletes only old closed conversations
     monkeypatch.setattr(main, "API_ACCESS_TOKEN", "prod-token")

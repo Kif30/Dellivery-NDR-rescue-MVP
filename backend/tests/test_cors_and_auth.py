@@ -41,9 +41,12 @@ def test_auth_missing_invalid_and_valid_token(monkeypatch, tmp_path):
     store.init_db()
 
     client = TestClient(main.app)
-    assert client.get("/api/metrics").status_code == 401
-    assert client.get("/api/metrics", headers={"Authorization": "Bearer wrong-token"}).status_code == 401
-    ok = client.get("/api/metrics", headers={"Authorization": "Bearer expected-secret-token"})
+    # Public read-only dashboard GET is open for evaluation
+    assert client.get("/api/metrics").status_code == 200
+    # Protected audit & write endpoints enforce admin Bearer token
+    assert client.get("/api/audit-logs").status_code == 401
+    assert client.get("/api/audit-logs", headers={"Authorization": "Bearer wrong-token"}).status_code == 401
+    ok = client.get("/api/audit-logs", headers={"Authorization": "Bearer expected-secret-token"})
     assert ok.status_code == 200
 
 

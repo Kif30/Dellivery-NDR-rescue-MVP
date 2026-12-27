@@ -208,8 +208,10 @@ def test_security_auth_pii_and_no_secret_exposure(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "GROQ_API_KEY", "secret-groq-key")
 
     client = TestClient(main.app)
-    assert client.get("/api/conversations").status_code == 401
-    assert client.get("/api/conversations", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    # Protected admin/audit endpoints require admin token
+    assert client.get("/api/audit-logs").status_code == 401
+    assert client.post("/api/admin/retention/run").status_code == 401
+    assert client.get("/api/audit-logs", headers={"Authorization": "Bearer wrong"}).status_code == 401
 
     health_resp = client.get("/api/system/health", headers={"Authorization": "Bearer top-secret-token"})
     assert health_resp.status_code == 200

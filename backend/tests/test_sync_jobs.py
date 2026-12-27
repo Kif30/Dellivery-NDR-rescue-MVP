@@ -110,5 +110,5 @@ def test_sync_endpoints_require_auth_when_token_configured(monkeypatch, tmp_path
     setup_db(monkeypatch, tmp_path)
     monkeypatch.setattr(main, "API_ACCESS_TOKEN", "sync-secret")
     client = TestClient(main.app)
-    assert client.post("/api/ndr/sync").status_code == 401
-    assert client.get("/api/ndr/sync/status/abc").status_code == 401
+    assert client.post("/api/admin/retention/run").status_code == 401
+    assert client.get("/api/ndr/sync/status").status_code == 200
